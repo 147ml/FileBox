@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  深色模式色板（v1.26.0 自动夜间模式）。
+  系统开启深色时自动生效（AppCompat DayNight + values-night 资源限定符）。
+  只覆盖需要变化的语义色；未列出的颜色沿用 values/colors.xml。
+-->
+<resources>
+    <!-- 主色：深色底上改用浅蓝（#64B5F6），保证文字/图标对比度 -->
+    <color name="primary">#64B5F6</color>
+    <color name="colorPrimary">#64B5F6</color>
+    <color name="primary_light">#1E3A5F</color>
+    <!-- 状态栏底色（运行时被 edge-to-edge 改为透明，这里只作兜底） -->
+    <color name="primary_dark">#121212</color>
+
+    <!-- 中性色 -->
+    <color name="background">#121212</color>
+    <color name="card_bg">#1E1E1E</color>
+    <color name="divider">#2C2C2C</color>
+
+    <!-- 文字色 -->
+    <color name="text_primary">#E6E6E6</color>
+    <color name="text_secondary">#A0A6B0</color>
+    <color name="text_hint">#6B7280</color>
+
+    <!-- 功能色 -->
+    <color name="success">#34D399</color>
+    <color name="warning">#FBBF24</color>
+    <color name="error">#EF5350</color>
+
+    <!-- 玻璃/浮层语义膜色（深色：薄白膜 + #1E1E1E 系浮层，暗玻璃 20% 白） -->
+    <color name="item_card_bg">#CC1E1E1E</color>
+    <color name="item_card_stroke">#33FFFFFF</color>
+    <color name="selected_fill">#3364B5F6</color>
+    <color name="selected_stroke">#8064B5F6</color>
+    <color name="menu_surface">#B81E1E1E</color>
+    <color name="dialog_surface">#C01E1E1E</color>
+    <color name="hud_surface">#8C2A2A2A</color>
+</resources>

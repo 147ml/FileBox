@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  上下文菜单浮层卡片（可复用）
+  - 自身 clickable=true：吃掉落在卡片内空白处的触摸，避免误触发外部点击关闭
+  - clipToOutline=true：让内部行的水波纹按卡片圆角裁切
+  - 全部动效只使用 alpha / scale / translate，不产生布局重新测量
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/menuCard"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="@drawable/bg_context_menu"
+    android:elevation="14dp"
+    android:clipToOutline="true"
+    android:clickable="true"
+    android:focusable="true"
+    android:minWidth="196dp"
+    android:paddingTop="6dp"
+    android:paddingBottom="6dp">
+
+    <!-- 头部：选中计数 + 关闭 -->
+    <LinearLayout
+        android:id="@+id/menuHeader"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="16dp"
+        android:paddingEnd="6dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp">
+
+        <TextView
+            android:id="@+id/menuTitle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:textSize="12sp"
+            android:textColor="#6B7280"
+            android:singleLine="true"
+            android:ellipsize="end" />
+
+        <TextView
+            android:id="@+id/menuClose"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:gravity="center"
+            android:text="✕"
+            android:textSize="13sp"
+            android:textColor="#9CA3AF"
+            android:clickable="true"
+            android:focusable="true"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/ctx_close" />
+    </LinearLayout>
+
+    <View
+        android:id="@+id/menuDivider"
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginBottom="4dp"
+        android:background="#12000000" />
+
+    <!-- 高度兜底：小屏/横屏/多菜单项时内部滚动，卡片不越出窗口 -->
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:scrollbars="none"
+        android:overScrollMode="never">
+
+        <LinearLayout
+            android:id="@+id/menuItems"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+    </ScrollView>
+
+</LinearLayout>

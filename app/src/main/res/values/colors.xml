@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 主色 -->
+    <color name="primary">#1976D2</color>
+    <color name="colorPrimary">#1976D2</color>
+    <color name="primary_light">#42A5F5</color>
+    <color name="primary_dark">#0D47A1</color>
+
+    <!-- 中性色 -->
+    <color name="background">#F5F7FA</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="divider">#E5E7EB</color>
+
+    <!-- 文字色 -->
+    <color name="text_primary">#1A1A2E</color>
+    <color name="text_secondary">#6B7280</color>
+    <color name="text_hint">#9CA3AF</color>
+
+    <!-- 功能色 -->
+    <color name="success">#059669</color>
+    <color name="warning">#F59E0B</color>
+    <color name="error">#E53935</color>
+
+    <!--
+      玻璃/浮层语义膜色（浅色口径 = v1.25.5 的硬编码值，逐项一致）。
+      对应的深色值在 values-night/colors.xml。
+    -->
+    <color name="item_card_bg">#CCFFFFFF</color>
+    <color name="item_card_stroke">#80FFFFFF</color>
+    <color name="selected_fill">#1F1976D2</color>
+    <color name="selected_stroke">#661976D2</color>
+    <color name="menu_surface">#B8FFFFFF</color>
+    <color name="dialog_surface">#C0FFFFFF</color>
+    <color name="hud_surface">#8CFFFFFF</color>
+
+    <color name="ic_launcher_background">#1976D2</color>
+</resources>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      基础主题：DayNight（v1.26.0 自动夜间模式）。
+      深浅色差异全部由 values-night/colors.xml 承担，所以这里不需要 values-night/themes.xml。
+      主题切换时系统会重建 Activity：当前目录走 prefs（KEY_CURRENT_PATH），不受影响。
+    -->
+    <style name="Theme.FileBox" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/primary</item>
+        <item name="colorPrimaryDark">@color/primary_dark</item>
+        <item name="colorAccent">@color/primary</item>
+        <item name="android:statusBarColor">@color/primary_dark</item>
+    </style>
+</resources>

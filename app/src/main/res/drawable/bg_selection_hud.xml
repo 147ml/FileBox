@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 选中态悬浮提示条（替代原 ActionMode 的“已选 N 项”栏，浮层显示、不参与主布局） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#F2202733" />
+    <corners android:radius="24dp" />
+</shape>

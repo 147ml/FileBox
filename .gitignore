@@ -1,0 +1,26 @@
+# Android build artifacts
+app/build/
+build/
+*.apk
+*.aab
+local.properties
+
+# IDE
+.idea/
+*.iml
+.gradle/
+
+# Kotlin build cache
+.kotlin/
+
+# Keystore files
+release.keystore
+*.keystore
+*.jks
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
