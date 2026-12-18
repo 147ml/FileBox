@@ -246,6 +246,9 @@ fun FileBoxApp(
                 backdrop = backdrop,
                 onOpenMenu = actions::onHudOpenMenu,
                 onClear = actions::onHudClear,
+                onSelectAll = actions::onHudSelectAll,
+                onCopy = actions::onHudCopy,
+                onCut = actions::onHudCut,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
@@ -881,6 +884,9 @@ private fun SelectionHud(
     backdrop: com.kyant.backdrop.Backdrop?,
     onOpenMenu: (android.graphics.Rect) -> Unit,
     onClear: () -> Unit,
+    onSelectAll: () -> Unit,
+    onCopy: () -> Unit,
+    onCut: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     // 菜单锚点 = ⋮ 按钮自身在窗口中的矩形：菜单从按钮处长出来、收回按钮处
@@ -901,6 +907,31 @@ private fun SelectionHud(
     ) {
         Text(hud.text, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = GlassInk.Primary)
         Spacer(Modifier.width(6.dp))
+        // 三个图标的图元占比不同（全选 18/24、复制 19×22、剪切 20/20），按占比调 iconSize
+        // 让三者视觉高度一致：全选 20dp、复制 16.5dp、剪切 18dp
+        GlassIconKey(
+            iconRes = R.drawable.ic_ctx_select_all,
+            onClick = onSelectAll,
+            backdrop = backdrop,
+            tint = GlassInk.Blue,
+            contentDescription = "全选"
+        )
+        GlassIconKey(
+            iconRes = R.drawable.ic_ctx_copy,
+            onClick = onCopy,
+            backdrop = backdrop,
+            tint = GlassInk.Blue,
+            iconSize = 16.5.dp,
+            contentDescription = "复制"
+        )
+        GlassIconKey(
+            iconRes = R.drawable.ic_ctx_cut,
+            onClick = onCut,
+            backdrop = backdrop,
+            tint = GlassInk.Blue,
+            iconSize = 18.dp,
+            contentDescription = "剪切"
+        )
         Box(
             Modifier.onGloballyPositioned { coords ->
                 val r = coords.boundsInWindow()

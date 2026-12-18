@@ -126,6 +126,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private static final int DLG_DIR_PICKER = 8;
     /** 粘贴时的同名冲突：覆盖 / 保留两者（整批一次询问）。 */
     private static final int DLG_PASTE_CONFLICT = 9;
+    /** 解压时的同名冲突：覆盖 / 保留两者（目标已有同名文件或文件夹）。 */
+    private static final int DLG_UNZIP_CONFLICT = 10;
     private int dialogKind = DLG_NONE;
     /**
      * 对话框「打开次数」计数：每次真正打开（新建/重命名/分享命名）自增一次，
@@ -149,6 +151,10 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private boolean dirPickerForUnzip;
     /** 待解压的压缩包（打开解压对话框时记住）。 */
     private File pendingArchive;
+    /** 待决策的解压冲突：压缩包 / 目标目录 / 解压对话框里填的名字。选完即清（onDialogDismiss 兜底）。 */
+    private File pendingUnzipArchive;
+    private File pendingUnzipDestDir;
+    private String pendingUnzipName;
 
     // 分享保存前逐个确认文件名：取消只中止本次保存，pendingShareUris 保留
     private List<Uri> shareNameUris;
@@ -162,9 +168,6 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private int conflictKind = DLG_NONE;
 
     // 上下文菜单动作 id
-    private static final String ACT_SELECT_ALL = "select_all";
-    private static final String ACT_COPY = "copy";
-    private static final String ACT_CUT = "cut";
     private static final String ACT_RENAME = "rename";
     private static final String ACT_SHARE = "share";
     private static final String ACT_ZIP = "zip";           // 子菜单入口：只切子菜单，不直接执行
@@ -585,6 +588,23 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     }
 
     @Override
+    public void onHudSelectAll() {
+        selectAll();
+    }
+
+    @Override
+    public void onHudCopy() {
+        copySelected();
+        exitSelectionMode();
+    }
+
+    @Override
+    public void onHudCut() {
+        cutSelected();
+        exitSelectionMode();
+    }
+
+    @Override
     public void onDialogConfirm(String text) {
         DialogUi current = ui.getDialog();
         // 压缩/解压/目录选择器各有专用确认通道（onZipConfirm / onUnzipConfirm / onDirConfirm），
@@ -609,6 +629,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         if (current instanceof DialogUi.Conflict) {
             if (dialogKind == DLG_PASTE_CONFLICT) {
                 resolvePasteConflict(text);
+            } else if (dialogKind == DLG_UNZIP_CONFLICT) {
+                resolveUnzipConflict(text);
             } else if (dialogKind == DLG_SHARE_CONFLICT || dialogKind == DLG_RENAME_CONFLICT) {
                 resolveNameConflict(text);
             } else {
@@ -733,6 +755,10 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         pendingDestDialog = null;
         dirPickerCurrent = null;
         pendingArchive = null;
+        // 取消解压冲突：放弃本次解压，新增快照一并清掉（不影响上面的 pendingArchive 既有语义）
+        pendingUnzipArchive = null;
+        pendingUnzipDestDir = null;
+        pendingUnzipName = null;
         // 粘贴冲突被取消：不粘贴，剪贴板原样保留，用户可立刻重试或换目录
         pendingPasteSources = null;
         pendingPasteTargetDir = null;
@@ -927,12 +953,7 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
 
     private List<MenuItemUi> buildMenuItems() {
         List<MenuItemUi> items = new ArrayList<>();
-        items.add(new MenuItemUi(ACT_SELECT_ALL, getString(R.string.ctx_action_select_all),
-                R.drawable.ic_ctx_select_all, false, false));
-        items.add(new MenuItemUi(ACT_COPY, getString(R.string.ctx_action_copy),
-                R.drawable.ic_ctx_copy, false, false));
-        items.add(new MenuItemUi(ACT_CUT, getString(R.string.ctx_action_cut),
-                R.drawable.ic_ctx_cut, false, false));
+        // 全选 / 复制 / 剪切在底部悬浮胶囊上，不进菜单
         // 重命名仅对单文件/单文件夹有意义：多选时由菜单自动隐藏
         items.add(new MenuItemUi(ACT_RENAME, getString(R.string.ctx_action_rename),
                 R.drawable.ic_ctx_rename, false, true));
@@ -956,17 +977,6 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private void handleContextAction(String actionId, File single) {
         if (actionId == null) return;
         switch (actionId) {
-            case ACT_SELECT_ALL:
-                selectAll();
-                break;
-            case ACT_COPY:
-                copySelected();
-                exitSelectionMode();
-                break;
-            case ACT_CUT:
-                cutSelected();
-                exitSelectionMode();
-                break;
             case ACT_RENAME:
                 renameSelected(single);
                 break;
@@ -1183,6 +1193,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     }
 
     private void updateClipboardBar() {
+        // 剪切态在列表里的半透明提示：复制/清空/换目录都走这里同步，旧剪切态立刻消失
+        adapter.setCutFiles(isCut ? new HashSet<>(clipboardFiles) : Collections.emptySet());
         if (clipboardFiles.isEmpty()) {
             ui.setClipboardLabel(null);
         } else {
@@ -1435,6 +1447,12 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             ui.setDialog(new DialogUi.Unzip(u.getArchiveName(), u.getFolderName(), u.getDestDir(), "名称不能包含 /", u.getNonce()));
             return;
         }
+        // 「.」「..」不是可创建的文件夹名：它们指向当前/上级目录，若当成同名目标放行，
+        // 「覆盖」的递归删除会删掉 destDir 或其父目录
+        if (".".equals(name) || "..".equals(name)) {
+            ui.setDialog(new DialogUi.Unzip(u.getArchiveName(), u.getFolderName(), u.getDestDir(), "名称无效", u.getNonce()));
+            return;
+        }
         if (!destDir.isDirectory()) {
             ui.setDialog(new DialogUi.Unzip(u.getArchiveName(), u.getFolderName(), u.getDestDir(), "解压位置不可用", u.getNonce()));
             return;
@@ -1445,12 +1463,60 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             Toast.makeText(this, "压缩包不存在", Toast.LENGTH_SHORT).show();
             return;
         }
-        File out = uniqueChildDir(destDir, name);
         File archive = pendingArchive;
+        File target = new File(destDir, name);
+        if (target.exists()) {
+            // 冲突提醒必须在主线程弹框等用户决策（后台任务弹不了框），也不能静默改名替用户决定；
+            // 这里只记快照，pendingArchive 保留给取消路径统一清理
+            pendingUnzipArchive = archive;
+            pendingUnzipDestDir = destDir;
+            pendingUnzipName = name;
+            dialogKind = DLG_UNZIP_CONFLICT;
+            ui.setDialog(unzipConflictDialog(target));
+            return;
+        }
+        // 无冲突：目标就是同名文件夹，直接解压（不再提前 unique 化）
         pendingArchive = null;
         ui.setDialog(null);
         dialogKind = DLG_NONE;
-        startUnzip(archive, out);
+        startUnzip(archive, target, false);
+    }
+
+    /** 解压同名冲突框：复用 DialogUi.Conflict（第三个「取消」按钮由 ConflictDialogBody 自带）。 */
+    private DialogUi unzipConflictDialog(File existing) {
+        String name = existing.getName();
+        if (existing.isDirectory()) {
+            return new DialogUi.Conflict(
+                    "存在同名文件夹",
+                    "目标位置已存在名为「" + name + "」的文件夹，请选择处理方式。覆盖将替换该文件夹（其内部文件一并删除），此操作不可撤销。",
+                    "覆盖原文件夹",
+                    "全部保留");
+        }
+        return new DialogUi.Conflict(
+                "存在同名文件",
+                "目标位置已存在名为「" + name + "」的文件，请选择处理方式。覆盖将替换原有内容，此操作不可撤销。",
+                "覆盖原文件",
+                "全部保留");
+    }
+
+    /** 解压冲突选择落地：覆盖 = 先删同名目标再解；保留两者 = 自动加序号命名。 */
+    private void resolveUnzipConflict(String choice) {
+        // 先取值再清字段：onStop()/返回键随时可能再进 onDialogDismiss
+        File archive = pendingUnzipArchive;
+        File destDir = pendingUnzipDestDir;
+        String name = pendingUnzipName;
+        pendingUnzipArchive = null;
+        pendingUnzipDestDir = null;
+        pendingUnzipName = null;
+        pendingArchive = null;
+        dialogKind = DLG_NONE;
+        ui.setDialog(null);
+        if (archive == null || destDir == null || name == null) return;
+        if (DialogUi.Conflict.CHOICE_OVERWRITE.equals(choice)) {
+            startUnzip(archive, new File(destDir, name), true);
+        } else if (DialogUi.Conflict.CHOICE_KEEP_BOTH.equals(choice)) {
+            startUnzip(archive, uniqueChildDir(destDir, name), false);
+        }
     }
 
     /** 「名称.ext → 名称(1).ext …」找不重名的文件。 */
@@ -1680,8 +1746,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         }
     }
 
-    /** 解压 [archive] 到 [destRoot] 目录（自动创建）。 */
-    private void startUnzip(final File archive, final File destRoot) {
+    /** 解压 [archive] 到 [destRoot] 目录（自动创建）；[overwrite] 时先删掉已存在的同名目标。 */
+    private void startUnzip(final File archive, final File destRoot, final boolean overwrite) {
         final String title = "解压中";
         // 改造前是 AsyncTask<Void, Void, Boolean> + showProgress(..., 0)：
         // 进度类型是 Void（onProgressUpdate 永远不可能被调用），max=0 又被 Math.max(1,0)
@@ -1690,6 +1756,9 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         new AsyncTask<Void, ProgressUi, Boolean>() {
             @Override
             protected Boolean doInBackground(Void... voids) {
+                // 覆盖必须先删干净再解：目录合并会新旧混写；递归删除大目录也不能放 UI 线程，
+                // 删不掉就按解压失败处理，不能带着旧内容继续解
+                if (overwrite && !deleteOverwriteTarget(archive, destRoot)) return false;
                 final ProgressSink sink = newSink("解压", title, snapshot -> publishProgress(snapshot));
                 // 只读归档元数据（不解压数据），拿不到就退化成转圈
                 sink.setTotalBytes(archiveTotalBytes(archive));
@@ -1723,6 +1792,24 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
                 exitSelectionMode();
             }
         }.execute();
+    }
+
+    /**
+     * 覆盖模式解压前清理同名目标（后台线程）。
+     * <p>目标若包含压缩包自身（例如把 B 目录里的 a.zip 解压覆盖到 B），先删会把压缩包一起删掉，
+     * 直接按失败处理，避免原目录被毁却什么也解不出来；删除抛异常同样按失败处理。</p>
+     */
+    private static boolean deleteOverwriteTarget(File archive, File destRoot) {
+        try {
+            String archivePath = archive.getCanonicalPath();
+            String targetPath = destRoot.getCanonicalPath();
+            if (archivePath.equals(targetPath) || archivePath.startsWith(targetPath + File.separator)) {
+                return false;
+            }
+            return PasteOps.deleteRecursive(destRoot, null);
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     /**

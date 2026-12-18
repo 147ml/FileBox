@@ -256,6 +256,15 @@ interface FileBoxActions {
     fun onHudOpenMenu(anchor: Rect)
     fun onHudClear()
 
+    /** 悬浮胶囊上的「全选」。 */
+    fun onHudSelectAll()
+
+    /** 悬浮胶囊上的「复制」：复制选中项后退出选择模式。 */
+    fun onHudCopy()
+
+    /** 悬浮胶囊上的「剪切」：剪切选中项后退出选择模式。 */
+    fun onHudCut()
+
     /** 对话框确认；输入类对话框带回输入文本，确认类传空串。 */
     fun onDialogConfirm(text: String)
     fun onDialogDismiss()

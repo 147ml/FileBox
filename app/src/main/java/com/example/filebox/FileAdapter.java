@@ -26,11 +26,15 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.ViewHolder> {
     private static final Interpolator MASK_OUT = new PathInterpolator(0.3f, 0f, 0.8f, 0.15f);
     private static final long DUR_MASK_IN = 180L;
     private static final long DUR_MASK_OUT = 140L;
+    /** 被剪切待粘贴的条目整行半透明，提示「已剪切、尚未粘贴」 */
+    private static final float CUT_ALPHA = 0.45f;
 
     private List<File> files = new ArrayList<>();
     private final OnItemClickListener clickListener;
     private final OnItemLongClickListener longClickListener;
     private Set<File> selectedFiles = new HashSet<>();
+    /** 被剪切待粘贴的文件集合：与选中态互不干扰，只在 isCut 时非空 */
+    private Set<File> cutFiles = new HashSet<>();
     public boolean suppressAnimation = false;
 
     /** 列表内容变化回调：玻璃采样层需要重录，否则玻璃后面还是旧画面（数据变化不一定伴随滚动） */
@@ -113,6 +117,42 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.ViewHolder> {
         if (changed) notifyGlassDirty();
     }
 
+    /**
+     * 更新被剪切集合。
+     * <p>与 {@link #setSelectedFiles} 同理，刻意不调 {@code notifyItemChanged}：只遍历新旧
+     * 差集、直接改已绑定条目的透明度，避免触发整条重绑/入场动画造成抽动。</p>
+     */
+    public void setCutFiles(Set<File> s) {
+        Set<File> oldCut = new HashSet<>(cutFiles);
+        cutFiles = s == null ? new HashSet<>() : s;
+        boolean changed = false;
+        for (int i = 0; i < files.size(); i++) {
+            File f = files.get(i);
+            boolean wasCut = oldCut.contains(f);
+            boolean nowCut = cutFiles.contains(f);
+            if (wasCut != nowCut) {
+                changed = true;
+                ViewHolder h = holderFor(i);
+                if (h != null) applyCutVisual(h, nowCut);
+                // 不在屏幕内（未绑定/已回收）：等自然绑定时按 cutFiles 呈现，无需通知
+            }
+        }
+        if (changed) notifyGlassDirty();
+    }
+
+    /** 被剪切待粘贴视觉：整行半透明。 */
+    private void applyCutVisual(ViewHolder h, boolean cut) {
+        View v = h.itemView;
+        // 若入场动画还在途，先停掉：否则它会继续把 alpha 拉回绑定时的旧终点，
+        // 半透明/恢复不透明的即时反馈会被动画吞掉
+        Object tag = v.getTag();
+        if (tag instanceof AnimatorSet && ((AnimatorSet) tag).isRunning()) {
+            ((AnimatorSet) tag).cancel();
+            v.setTranslationY(0f);
+        }
+        v.setAlpha(cut ? CUT_ALPHA : 1f);
+    }
+
     /** 选中态变化不产生滚动事件：主动通知玻璃采样层重录，否则玻璃里还是选中前的画面 */
     private void notifyGlassDirty() {
         if (recyclerView == null || onListChanged == null) return;
@@ -178,18 +218,20 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.ViewHolder> {
         h.fileIcon.setImageResource(f.isDirectory() ? R.drawable.ic_folder : R.drawable.ic_file);
 
         applySelectionVisual(h, selectedFiles.contains(f));
+        boolean isCut = cutFiles.contains(f);
 
         // 入场动画：仅目录加载后绑定的前若干条，且 suppress 时跳过
         // 用 adapter position 而不是「已绑定计数」：预取/回收会打乱绑定顺序，
         // 按计数排序时下半屏条目的入场延迟会乱序，看起来是「一片片跳」
         if (!suppressAnimation && entrancePending && i < MAX_ENTRANCE_ITEMS) {
-            animateItem(h.itemView, i);
+            // 终点 alpha 必须跟剪切态走：否则目录刚加载完动画一结束就把半透明盖回不透明
+            animateItem(h.itemView, i, isCut ? CUT_ALPHA : 1f);
             entranceCount++;
         } else {
             // 复位偏移与透明度，避免复用池里带出上一次动画的中间态。
-            // 选中态不再通过条目 alpha 表达（改由遮罩层承担），条目始终 alpha=1
+            // 选中态由遮罩层承担；条目 alpha 只表达「被剪切待粘贴」的半透明
             h.itemView.setTranslationY(0f);
-            h.itemView.setAlpha(1f);
+            h.itemView.setAlpha(isCut ? CUT_ALPHA : 1f);
         }
 
         h.itemView.setOnClickListener(v -> {
@@ -205,11 +247,11 @@ public class FileAdapter extends RecyclerView.Adapter<FileAdapter.ViewHolder> {
         });
     }
 
-    private void animateItem(View view, int index) {
+    private void animateItem(View view, int index, float endAlpha) {
         // 用 ObjectAnimator 而非 ViewPropertyAnimator：startDelay 期间属性保持真值，
         // 动画启动那一帧才落到起始值。旧写法先 setAlpha(0) 再等延迟，
         // 若动画在等待/播放中被取消，条目会卡在透明态（列表空白的根因）
-        ObjectAnimator alpha = ObjectAnimator.ofFloat(view, "alpha", 0f, 1f);
+        ObjectAnimator alpha = ObjectAnimator.ofFloat(view, "alpha", 0f, endAlpha);
         // 位移 80px→24px、延迟 30ms→18ms：原来的幅度在屏幕下半部视觉太强，
         // 像「条目掉下来又弹回去」
         ObjectAnimator translation = ObjectAnimator.ofFloat(view, "translationY", 24f, 0f);
