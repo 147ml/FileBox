@@ -25,6 +25,8 @@ object GlassMotion {
     const val SCRIM_OUT_MS = 170
     const val MENU_MOVE_MS = 200
     const val HUD_MS = 150
+    /** 输入框换行长高：跟对话框卡片同一套强调型减速节奏 */
+    const val FIELD_GROW_MS = 220
 
     const val SCALE_IN_FROM = 0.82f
     const val SCALE_OUT_TO = 0.86f

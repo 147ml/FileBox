@@ -15,8 +15,8 @@ android {
         minSdk = 29
         // 保持 34：targetSdk 提升会强制 edge-to-edge 等行为变更，本版本只做 UI 玻璃化，不掺行为变更
         targetSdk = 34
-        versionCode = 43
-        versionName = "1.30.1"
+        versionCode = 45
+        versionName = "1.32.0"
         // 只打 ARM（真机都是 arm64/armeabi；x86 是模拟器架构，白占体积）
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

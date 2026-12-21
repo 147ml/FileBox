@@ -128,6 +128,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private static final int DLG_PASTE_CONFLICT = 9;
     /** 解压时的同名冲突：覆盖 / 保留两者（目标已有同名文件或文件夹）。 */
     private static final int DLG_UNZIP_CONFLICT = 10;
+    /** 待保存分享文件时点了已有文件：确认是否覆盖（确认后以该文件名保存）。 */
+    private static final int DLG_SHARE_OVERWRITE = 11;
     private int dialogKind = DLG_NONE;
     /**
      * 对话框「打开次数」计数：每次真正打开（新建/重命名/分享命名）自增一次，
@@ -193,17 +195,7 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         setupEdgeToEdge();
 
         adapter = new FileAdapter(
-                file -> {
-                    if (!selectedFiles.isEmpty()) {
-                        toggleSelection(file);
-                        return;
-                    }
-                    if (file.isDirectory()) {
-                        loadDirectory(file);
-                    } else {
-                        openFile(file);
-                    }
-                },
+                file -> onItemClick(file),
                 (file, anchorView) -> onItemLongPressed(file, rectOf(anchorView))
         );
 
@@ -356,9 +348,15 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         }
         if (file.isDirectory()) {
             loadDirectory(file);
-        } else {
-            openFile(file);
+            return;
         }
+        // 待保存分享文件（右下角有「保存到此处」）时，点已有文件不是打开查看，
+        // 而是询问是否以这个文件名覆盖保存；非保存状态仍照旧打开。
+        if (isShareSavePending() && file.exists()) {
+            confirmShareOverwrite(file);
+            return;
+        }
+        openFile(file);
     }
 
     @Override
@@ -615,10 +613,17 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             return;
         }
         if (current instanceof DialogUi.Confirm) {
-            // 删除确认：必须是明确的 Confirm 才执行，
+            // 删除确认 / 待保存分享文件时点已有文件的覆盖确认：必须是明确的 Confirm 才执行，
             // 不能用 "非 Input 即 Confirm" 判定——对话框已关闭时 current 为 null 会误删
+            int kind = dialogKind;
             ui.setDialog(null);
             dialogKind = DLG_NONE;
+            if (kind == DLG_SHARE_OVERWRITE) {
+                File target = dialogTargetFile;
+                dialogTargetFile = null;
+                if (target != null) startShareOverwriteSave(target);
+                return;
+            }
             if (pendingDeleteTargets != null) {
                 deleteFiles(pendingDeleteTargets);
                 pendingDeleteTargets = null;
@@ -687,6 +692,13 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
                 ui.setDialog(shareNameDialog(shareNameCurrentDefault, "名称不能包含 /"));
                 return;
             }
+            // 本批次里已经确认过的名字（含待保存状态下点已有文件选定的覆盖目标）
+            // 必须排在 target.exists() 之前拦下：否则会再弹一次冲突选择，若又选「覆盖」，
+            // 本批两个文件写向同一个目标，前一个就被后一个覆盖掉了（丢文件）。
+            if (shareNameConfirmed != null && shareNameConfirmed.contains(name)) {
+                ui.setDialog(shareNameDialog(shareNameCurrentDefault, "本批次已使用该名称"));
+                return;
+            }
             // 目标位置已有同名文件：弹选项让用户选「覆盖」或「保留两者（加序号）」
             File target = new File(dir, name);
             if (target.isDirectory()) {
@@ -696,11 +708,6 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             }
             if (target.exists()) {
                 showShareNameConflict(name);
-                return;
-            }
-            // 本批次里前几个文件已经确认过的名字：还没有落盘，「覆盖」无从谈起，按重名打回
-            if (shareNameConfirmed != null && shareNameConfirmed.contains(name)) {
-                ui.setDialog(shareNameDialog(shareNameCurrentDefault, "本批次已使用该名称"));
                 return;
             }
             if (shareNameConfirmed == null) shareNameConfirmed = new ArrayList<>();
@@ -2049,8 +2056,65 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     }
 
     private void updateSaveButton() {
-        boolean show = pendingShareUris != null && !pendingShareUris.isEmpty();
+        boolean show = isShareSavePending();
         ui.setShareLabel(show ? "收到 " + pendingShareUris.size() + " 个文件" : null);
+    }
+
+    /** 是否处于待保存分享文件状态（右下角「保存到此处」可见）。 */
+    private boolean isShareSavePending() {
+        return pendingShareUris != null && !pendingShareUris.isEmpty();
+    }
+
+    /**
+     * 待保存状态下点击了列表里已有的文件：弹确认框询问是否覆盖。
+     * 取消只关闭对话框，pendingShareUris 原样保留；确认后以该文件名覆盖保存。
+     */
+    private void confirmShareOverwrite(File target) {
+        pendingDeleteTargets = null;
+        dialogTargetFile = target;
+        dialogKind = DLG_SHARE_OVERWRITE;
+        ui.setDialog(new DialogUi.Confirm(
+                "覆盖文件",
+                "已存在「" + target.getName() + "」，是否覆盖？",
+                "覆盖"
+        ));
+    }
+
+    /**
+     * 确认覆盖已有文件后的保存入口：
+     *  - 第 1 个待保存文件直接使用被点已有文件的名字覆盖，不再弹命名/冲突确认；
+     *  - 多文件分享的其余文件仍逐个走现有命名确认流程（名字与 URI 一一对应，不丢文件）；
+     *  - 全部就绪后交给 saveShareFiles，沿用现有进度卡与完成 Toast。
+     */
+    private void startShareOverwriteSave(File target) {
+        if (!isShareSavePending() || savingShare || target == null) return;
+        if (currentDir == null || !currentDir.exists()) {
+            Toast.makeText(this, "目录不存在", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (target.isDirectory()) {
+            Toast.makeText(this, "同名位置是文件夹，无法覆盖", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        shareNameUris = new ArrayList<>(pendingShareUris);
+        shareNameConfirmed = new ArrayList<>();
+        shareNameDir = currentDir;
+        // 第 1 个文件已由用户确认：名字固定为被点已有文件的名字
+        shareNameConfirmed.add(target.getName());
+        shareNameIndex = 1;
+        ui.setDialog(null);
+        dialogKind = DLG_NONE;
+        if (shareNameIndex >= shareNameUris.size()) {
+            // 单文件：与正常保存走同一出口
+            List<Uri> uris = new ArrayList<>(shareNameUris);
+            List<String> names = new ArrayList<>(shareNameConfirmed);
+            File dir = shareNameDir;
+            resetShareNameState();
+            saveShareFiles(uris, names, dir);
+        } else {
+            // 多文件：第 2..N 个仍逐个弹现有命名确认框，标题序号从 2/N 开始
+            showNextShareNameDialog();
+        }
     }
 
     private void savePendingFiles() {

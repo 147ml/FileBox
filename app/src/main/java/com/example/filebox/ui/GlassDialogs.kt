@@ -46,6 +46,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -53,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.filebox.R
@@ -565,6 +567,99 @@ private fun FormatChip(label: String, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** 主名输入框最多显示的行数：超过后框内滚动，不再长高。 */
+private const val MAX_NAME_LINES = 5
+
+/**
+ * 输入框自适应高度：子级按「不限高」测量（拿到换行后的自然高度），向父级只报动画高度，
+ * 内容一律从顶部往下铺 —— 框体是「向下长高」的，顶边不动、底边随动画下移。
+ *
+ * 外层 [dialogInputBox] 的圆角底与描边画在这个动画高度上，动画途中多出来的一截文字被圆角裁掉。
+ * 动画值还没起步（首帧测量）时直接报自然高度，避免对话框刚弹出时闪一帧塌陷。
+ */
+private fun Modifier.animatedFieldHeight(
+    animatedHeightPx: Int,
+    onNaturalHeight: (Int) -> Unit,
+): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(
+        constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+    )
+    onNaturalHeight(placeable.height)
+    val height = (if (animatedHeightPx > 0) animatedHeightPx else placeable.height)
+        .coerceIn(constraints.minHeight, constraints.maxHeight)
+    layout(placeable.width, height) { placeable.place(0, 0) }
+}
+
+/**
+ * 滤掉换行符：文件名里不能有换行（多行输入框的软键盘「换行」或粘贴会带进来）。
+ * 光标 / 选区按被删掉的字符数前移，输入位置不跳动。
+ */
+private fun TextFieldValue.withoutNewlines(): TextFieldValue {
+    if (!text.contains('\n') && !text.contains('\r')) return this
+    fun keepBefore(index: Int): Int {
+        var kept = 0
+        for (i in 0 until index.coerceAtMost(text.length)) {
+            val c = text[i]
+            if (c != '\n' && c != '\r') kept++
+        }
+        return kept
+    }
+    return TextFieldValue(
+        text = text.filter { it != '\n' && it != '\r' },
+        selection = TextRange(keepBefore(selection.min), keepBefore(selection.max))
+    )
+}
+
+/**
+ * 重命名主名输入框：文件名超过框宽自动换行（最多 [MAX_NAME_LINES] 行）；
+ * 换行后框体向下长高、卡片随之变高，高度变化走平滑动画。
+ */
+@Composable
+private fun WrappingNameField(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    onDone: () -> Unit,
+    focusRequester: FocusRequester,
+    modifier: Modifier = Modifier,
+) {
+    // 换行后的自然高度（测量阶段回填）与当前显示高度（动画值）
+    var naturalHeight by remember { mutableStateOf(0) }
+    val heightAnim = remember { Animatable(0f) }
+    LaunchedEffect(naturalHeight) {
+        if (naturalHeight <= 0) return@LaunchedEffect
+        if (heightAnim.value <= 0f) {
+            // 首次测量：直接落到自然高度，不做动画（否则对话框一打开就「长」一下）
+            heightAnim.snapTo(naturalHeight.toFloat())
+        } else {
+            heightAnim.animateTo(
+                naturalHeight.toFloat(),
+                tween(GlassMotion.FIELD_GROW_MS, easing = GlassMotion.EmphasizedDecelerate)
+            )
+        }
+    }
+    Box(
+        modifier
+            .dialogInputBox()
+            .animatedFieldHeight(heightAnim.value.toInt()) { naturalHeight = it }
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            // 多行：超宽自动折行；超过 5 行后框内滚动，框高不再变
+            singleLine = false,
+            maxLines = MAX_NAME_LINES,
+            textStyle = TextStyle(fontSize = 16.sp, color = GlassInk.Primary),
+            cursorBrush = SolidColor(GlassInk.Blue),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { onDone() }),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester)
+        )
+    }
+}
+
 @Composable
 private fun RenameDialogBody(
     dialog: DialogUi.Rename,
@@ -581,11 +676,12 @@ private fun RenameDialogBody(
             )
         )
     }
+    // 后缀预填但不全选：初始光标收在末尾，避免出现整段蓝色选中态。
     var ext by remember(dialog.nonce) {
         mutableStateOf(
             TextFieldValue(
                 text = dialog.extension,
-                selection = TextRange(0, dialog.extension.length)
+                selection = TextRange(dialog.extension.length)
             )
         )
     }
@@ -607,35 +703,31 @@ private fun RenameDialogBody(
     Column(Modifier.padding(20.dp)) {
         Text(dialog.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = GlassInk.Primary)
         Spacer(Modifier.height(14.dp))
+        // 顶对齐：主名框换行后向下长高，后缀框与点号留在第一行不动
         Row(
             Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.Top
         ) {
-            Box(
-                Modifier
-                    .weight(1f)
-                    .dialogInputBox()
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-            ) {
-                BasicTextField(
-                    value = base,
-                    onValueChange = { base = it; edited = true },
-                    singleLine = true,
-                    textStyle = TextStyle(fontSize = 16.sp, color = GlassInk.Primary),
-                    cursorBrush = SolidColor(GlassInk.Blue),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { onConfirm(fullName) }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(focusRequester)
-                )
-            }
+            WrappingNameField(
+                value = base,
+                onValueChange = { base = it.withoutNewlines(); edited = true },
+                onDone = { onConfirm(fullName) },
+                focusRequester = focusRequester,
+                modifier = Modifier.weight(1f)
+            )
             Spacer(Modifier.width(6.dp))
-            Text(".", fontSize = 16.sp, color = GlassInk.Secondary)
+            // 点号补 10dp 上内边距：与输入框里第一行文字对齐（输入框自带 10dp 上下内边距）
+            Text(
+                ".",
+                fontSize = 16.sp,
+                color = GlassInk.Secondary,
+                modifier = Modifier.padding(top = 10.dp)
+            )
             Spacer(Modifier.width(6.dp))
             Box(
                 Modifier
-                    .width(88.dp)
+                    // 约 5 个字母宽：16sp 实测常见后缀（最宽 webm≈43.5dp）+ 左右内边距 20dp + 光标余量。
+                    .width(68.dp)
                     .dialogInputBox()
                     .padding(horizontal = 10.dp, vertical = 10.dp)
             ) {
