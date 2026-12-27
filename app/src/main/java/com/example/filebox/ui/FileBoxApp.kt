@@ -14,6 +14,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -59,10 +60,13 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -75,6 +79,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -84,6 +89,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
@@ -100,16 +108,69 @@ import com.kyant.backdrop.shadow.Shadow
 import com.example.filebox.R
 import java.io.File
 
+/** 页面渐变的终点（px，与 v1.25.5 逐值一致）：盒子背景与活动标签实底共用。 */
+internal val PageGradientEnd = Offset(1400f, 2400f)
+
 /**
- * 文件盒子首页（液态玻璃版）。
+ * 页面渐变底：给玻璃提供"可透的底料"，纯平色会让玻璃看起来像塑料。
  *
- * 结构（统一玻璃设计铁律）：
- *  - 内容捕获层（layerBackdrop）：渐变底 + RecyclerView。AndroidView 的绘制不进 Compose
+ * v1.26.0：两套底料。浅色与 1.25.5 完全一致；深色用深蓝黑渐变（#14161A → #1A1C22 → #131519），
+ * 让深色下的白膜玻璃有明暗层次、不至于糊成一块灰。
+ * v1.37.0 改成取色函数：盒内背景（起点 = 盒子左上角）和活动标签实底（同一坐标系）各建一次 Brush。
+ */
+@Composable
+internal fun pageGradientColors(): List<Color> =
+    if (isSystemInDarkTheme()) {
+        listOf(
+            Color(0xFF14161A),
+            Color(0xFF1A1C22),
+            Color(0xFF131519),
+        )
+    } else {
+        listOf(
+            Color(0xFFEAF1FA),
+            Color(0xFFF6F1FA),
+            Color(0xFFE8F2F8),
+        )
+    }
+
+@Composable
+private fun pageBackground(): Brush =
+    Brush.linearGradient(colors = pageGradientColors(), start = Offset(0f, 0f), end = PageGradientEnd)
+
+/**
+ * 包围盒裁剪形状：四角自适应圆角（[TabBoxSpec.boxRadiusFor]，四角统一）；底边比容器底再内缩 [TabBoxSpec.BoxMargin]，
+ * 使盒底与左右边距同为 4dp（小白条在盒内，盒底框露在小白条下面）。
+ * 用内缩形状而不给容器加底 padding：盒内 bottomInset 锚点保持原绝对位置不动。
+ * [radiusPx] 与 [TabBoxGeometry.boxRadiusPx] 必须同源（同一 px 值），否则裁剪与描边/投影会错位。
+ */
+private class TabBoxShape(private val radiusPx: Float) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        val bottomInset = with(density) { TabBoxSpec.BoxMargin.toPx() }
+        return Outline.Rounded(
+            RoundRect(
+                Rect(0f, 0f, size.width, size.height - bottomInset),
+                CornerRadius(radiusPx),
+            )
+        )
+    }
+}
+
+/**
+ * 文件盒子首页（液态玻璃版，v1.37.0 多标签页）。
+ *
+ * 结构（自下而上，几何口径见 [TabBoxSpec]；圆角按窗口短边自适应 22dp@384dp）：
+ *  - 外层底色 → 包围盒投影 → **包围盒**（裁圆角、四周留 4dp）→ 活动标签实底 → 标签条
+ *    → 标签描边 → 盒内浮层（菜单 / 对话框 / 进度）→ 标签长按菜单。
+ *  - **包围盒里面就是原来的界面**，一帧没动：
+ *    内容捕获层（渐变底 + RecyclerView）+ 玻璃浮层。AndroidView 的绘制不进 Compose
  *    的 GraphicsLayer 录制，所以用自定义 onDraw「drawContent() + 手动补画 RecyclerView」；
  *    列表先录进专属 rvLayer 再嵌入（系统拉伸回弹是 RenderNode.stretch 畸变，会落到
  *    「当前画布宿主的 RenderNode」上，录进 rvLayer 才不会连背景一起拉，玻璃得以同步拉伸）；
  *    滚动 / 数据变化 / 回弹动画都会触发采样重录（否则玻璃后面的画面会冻结）。
  *  - 全部玻璃浮层在捕获层**之外**（玻璃元素在采样层内 = 自指循环 = 必崩）。
+ *  - 盒内浮层（上下文菜单 / 对话框 / 进度卡）仍按窗口坐标定位，只在绘制时裁到包围盒内：
+ *    遮罩与卡片出不了盒子，标签条始终看得出是个「窗口边框」。
  */
 @Composable
 fun FileBoxApp(
@@ -144,165 +205,257 @@ fun FileBoxApp(
     }
     val backdrop = rememberLayerBackdrop(onDraw = backdropOnDraw)
 
-    // ── 顶部玻璃区占位（列表内容从玻璃下方开始，滚动时穿过玻璃）──
+    // ── 系统栏 inset：标签条贴在状态栏下面，盒底离屏幕底 BoxMargin 把小白条包在盒内 ──
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    // 剪贴板条出现/消失时顶栏多/少一行，列表顶部内边距跟着让位
-    val barsHeight = TopBarsHeight + if (state.clipboardLabel != null) ClipboardBarExtra else 0.dp
-    val topPadPx = with(density) { (statusTop + barsHeight).roundToPx() }
-    val bottomPadPx = with(density) { (navBottom + 16.dp).roundToPx() }
+    val stripState = remember { TabStripState() }
+    var tabMenu by remember { mutableStateOf<TabMenuTarget?>(null) }
 
-    Box(modifier.fillMaxSize().background(adaptiveColor(Color(0xFFEFF4FA), Color(0xFF121212)))) {
-        // ── 内容捕获层 ──
-        // 纸面必须挂在本节点的 modifier 链上（layerBackdrop 之后）才进采样层：
-        // 纸面只做子组件时采样区大面积透明 → 真身透出/重影/折射无对象（实锤）
-        Box(
-            Modifier
-                .fillMaxSize()
-                .layerBackdrop(backdrop)
-                .background(pageBackground())
-                .drawWithContent {
-                    state.scrollTick
-                    drawContent()
-                }
-        ) {
-            FileRecycler(
-                state = state,
-                actions = actions,
-                recyclerRef = recyclerRef,
-                topPadPx = topPadPx,
-                bottomPadPx = bottomPadPx,
-            )
-            EmptyState(state.listEmpty, state.searchEmpty)
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val boxTop = statusTop + TabBoxSpec.StripTopPad + TabBoxSpec.TabHeight
+        // 盒底离屏幕底 BoxMargin（与左右同距 4dp）：小白条在盒内，盒底框露在小白条下面；
+        // TabBoxShape 底边按同一距离内缩，盒内容裁剪与投影 / 描边几何完全对齐
+        val boxBottomInset = TabBoxSpec.BoxMargin
+        // 列表 / 底部悬浮件离手势条 inset 的让位（保持 1.37.0 之前相对屏幕底的绝对位置）
+        val bottomInset = navBottom + TabBoxSpec.BoxBottomGap
+        val usable = TabBoxSpec.usableWidth(maxWidth)
+        // 圆角按窗口短边自适应（configuration 的屏幕宽高，不受 IME 缩窗影响）；
+        // 盒内容裁剪与 TabBoxGeometry 共用同一个 px，避免裁剪/描边/投影错位。
+        val configuration = LocalConfiguration.current
+        val boxShortSide = minOf(
+            configuration.screenWidthDp,
+            configuration.screenHeightDp,
+        ).dp
+        val boxRadiusPx = with(density) { TabBoxSpec.boxRadiusFor(boxShortSide).toPx() }
+        val boxShape = remember(boxRadiusPx) { TabBoxShape(boxRadiusPx) }
+        val geometry = TabBoxGeometry(
+            widthPx = with(density) { maxWidth.toPx() },
+            stripTopPx = with(density) { (statusTop + TabBoxSpec.StripTopPad).toPx() },
+            tabsLeftPx = with(density) { TabBoxSpec.TabsLeft.toPx() },
+            tabsUsablePx = with(density) { usable.roundToPx().toFloat() },
+            boxLeftPx = with(density) { TabBoxSpec.BoxMargin.toPx() },
+            boxTopPx = with(density) { boxTop.toPx() },
+            boxRightPx = with(density) { (maxWidth - TabBoxSpec.BoxMargin).toPx() },
+            boxBottomPx = with(density) { (maxHeight - boxBottomInset).toPx() },
+            boxRadiusPx = boxRadiusPx,
+            tabRadiusPx = with(density) { TabBoxSpec.TabRadius.toPx() },
+            tabFootPx = with(density) { TabBoxSpec.TabFoot.toPx() },
+            tabGapPx = with(density) { TabBoxSpec.TabGap.toPx() },
+            fillDepthPx = with(density) { 3.dp.toPx() },
+        )
+        // 列表顶部避让（盒内坐标）：玻璃区占位，剪贴板条出现时再让一行；
+        // 底部避让：盒底离屏幕底 4dp，导航栏 inset + 原盒底让出的 8dp + 24dp 余量补进 padding
+        val barsHeight = TabBoxSpec.BoxListTopPad +
+            if (state.clipboardLabel != null) TabBoxSpec.ClipboardBarExtra else 0.dp
+        val topPadPx = with(density) { barsHeight.roundToPx() }
+        val bottomPadPx = with(density) {
+            (bottomInset + TabBoxSpec.BoxListBottomPad).roundToPx()
         }
+        // 长按标签菜单时只压暗盒内（标签条保持明亮）
+        val tabMenuScrim = adaptiveColor(Color(0x1A0B1220), Color(0x29000000))
+        val tabMenuScrimA by animateFloatAsState(
+            if (tabMenu != null) 1f else 0f,
+            tween(180),
+            label = "tabMenuScrim"
+        )
 
-        // ── 玻璃浮层：顶部（顶栏 / 剪贴板）──
-        Column(
-            Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(horizontal = 8.dp)
-                .padding(top = 6.dp)
-        ) {
-            TopNavGlass(state, actions, backdrop)
-            Spacer(Modifier.height(6.dp))
-            state.clipboardLabel?.let { label ->
-                ClipboardGlass(label, backdrop, actions::onPaste, actions::onClearClipboard)
-                Spacer(Modifier.height(6.dp))
-            }
-        }
+        Box(Modifier.fillMaxSize()) {
+            // ── 外层底色 + 包围盒投影 ──
+            ChromeBackground(Modifier.fillMaxSize())
+            TabBoxShadowLayer(geometry, stripState, Modifier.fillMaxSize())
 
-        // ── 分享暂存：右下角竖排，取消在保存的正上方（同一中轴线）──
-        // 保存＝彩虹环玻璃钮；取消＝红色玻璃（纯红环 + 同色光晕，不转），语义上区别于主操作。
-        // 外框比本体大 glowDp，边距/间距都按外框算：
-        // 底 8 + 光晕 12 = 本体离底 20dp；本体视觉间距 = 取消光晕 9 + 外框间距 4 + 保存光晕 12 = 25dp。
-        if (state.shareLabel != null) {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .navigationBarsPadding()
-                    .padding(end = 4.dp, bottom = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+            // ── 包围盒：里面就是原来的界面 ──
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .padding(
+                        start = TabBoxSpec.BoxMargin,
+                        end = TabBoxSpec.BoxMargin,
+                        top = boxTop,
+                    )
+                    .clip(boxShape)
             ) {
-                AuroraGlassFab(
-                    iconRes = R.drawable.ic_close,
-                    onClick = actions::onDiscardShare,
-                    backdrop = backdrop,
-                    tint = GlassInk.Red,
-                    size = 40.dp,
-                    iconSize = 18.dp,
-                    ringWidth = 1.5.dp,
-                    glowDp = 9.dp,
-                    glowStrength = 0.55f,
-                    spinSeconds = 10,
-                    ringColor = GlassInk.Red,
-                    glassTint = Color(0x33D32F2F),
-                    contentDescription = "取消分享"
-                )
-                AuroraGlassFab(
-                    iconRes = R.drawable.ic_save,
-                    onClick = actions::onSaveShare,
-                    backdrop = backdrop,
-                    tint = GlassInk.Orange,
-                    size = 56.dp,
-                    iconSize = 26.dp,
-                    contentDescription = "保存到此处"
-                )
-            }
-        }
+                // ── 内容捕获层 ──
+                // 纸面必须挂在本节点的 modifier 链上（layerBackdrop 之后）才进采样层：
+                // 纸面只做子组件时采样区大面积透明 → 真身透出/重影/折射无对象（实锤）
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .layerBackdrop(backdrop)
+                        .background(pageBackground())
+                        .drawWithContent {
+                            state.scrollTick
+                            drawContent()
+                        }
+                ) {
+                    FileRecycler(
+                        state = state,
+                        actions = actions,
+                        recyclerRef = recyclerRef,
+                        topPadPx = topPadPx,
+                        bottomPadPx = bottomPadPx,
+                    )
+                    EmptyState(state.listEmpty, state.searchEmpty, bottomInset)
+                }
 
-        // ── 最上层：菜单 / 对话框 / 进度（都必须在捕获层之外）──
-        GlassMenuLayer(
-            backdrop = backdrop,
-            menu = state.menu,
-            onAction = actions::onMenuAction,
-            onDismiss = actions::onMenuDismissed,
-        )
-        // ── 底部选中悬浮条（画在菜单层之上：菜单展开时不被遮罩压暗，按钮仍可点）──
-        state.hud?.let { hud ->
-            SelectionHud(
-                hud = hud,
-                backdrop = backdrop,
-                onOpenMenu = actions::onHudOpenMenu,
-                onClear = actions::onHudClear,
-                onSelectAll = actions::onHudSelectAll,
-                onCopy = actions::onHudCopy,
-                onCut = actions::onHudCut,
+                // ── 玻璃浮层：顶部（顶栏 / 剪贴板）──
+                Column(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        // 条太贴盒沿会显得局促 → 四边留白统一 8dp（原 4dp）；宽度随之收窄 8dp
+                        .padding(horizontal = TopNavInset)
+                        .padding(top = TopNavInset)
+                ) {
+                    TopNavGlass(state, actions, backdrop)
+                    Spacer(Modifier.height(6.dp))
+                    state.clipboardLabel?.let { label ->
+                        ClipboardGlass(label, backdrop, actions::onPaste, actions::onClearClipboard)
+                        Spacer(Modifier.height(6.dp))
+                    }
+                }
+
+                // ── 分享暂存：盒内右下角竖排，取消在保存的正上方（同一中轴线）──
+                // 保存＝彩虹环玻璃钮；取消＝红色玻璃（纯红环 + 同色光晕，不转），语义上区别于主操作。
+                // 外框比本体大 glowDp，边距/间距都按外框算：盒底离屏幕底 4dp 后，
+                // 底部再让出 bottomInset（导航栏 inset + 8dp），保持原来离盒底 12dp 的视觉位置：
+                // 本体离屏幕底 12dp + bottomInset，取消光晕 9 + 间距 4 + 保存光晕 12 = 25dp。
+                if (state.shareLabel != null) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 4.dp, bottom = bottomInset + 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        AuroraGlassFab(
+                            iconRes = R.drawable.ic_close,
+                            onClick = actions::onDiscardShare,
+                            backdrop = backdrop,
+                            tint = GlassInk.Red,
+                            size = 40.dp,
+                            iconSize = 18.dp,
+                            ringWidth = 1.5.dp,
+                            glowDp = 9.dp,
+                            glowStrength = 0.55f,
+                            spinSeconds = 10,
+                            ringColor = GlassInk.Red,
+                            glassTint = Color(0x33D32F2F),
+                            contentDescription = "取消分享"
+                        )
+                        AuroraGlassFab(
+                            iconRes = R.drawable.ic_save,
+                            onClick = actions::onSaveShare,
+                            backdrop = backdrop,
+                            tint = GlassInk.Orange,
+                            size = 56.dp,
+                            iconSize = 26.dp,
+                            contentDescription = "保存到此处"
+                        )
+                    }
+                }
+
+                // ── 底部选中悬浮条 ──
+                state.hud?.let { hud ->
+                    SelectionHud(
+                        hud = hud,
+                        backdrop = backdrop,
+                        onOpenMenu = actions::onHudOpenMenu,
+                        onClear = actions::onHudClear,
+                        onSelectAll = actions::onHudSelectAll,
+                        onCopy = actions::onHudCopy,
+                        onCut = actions::onHudCut,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = bottomInset + 16.dp)
+                    )
+                }
+
+                // ── 长按标签菜单的浅遮罩：只盖盒内，纯色可以走透明度 ──
+                if (tabMenuScrimA > 0.01f) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = tabMenuScrimA }
+                            .background(tabMenuScrim)
+                    )
+                }
+            }
+
+            // ── 活动标签实底 + 包围盒描边（压住盒沿、托在标签文字下面）──
+            TabBoxFillLayer(geometry, stripState, Modifier.fillMaxSize())
+
+            // ── 标签条 ──
+            TabStrip(
+                tabs = state.tabs,
+                strip = stripState,
+                usable = usable,
+                onTabClick = actions::onTabClick,
+                onTabLongPress = { id, left ->
+                    // 只剩 1 个标签时没有可关的东西：交给业务侧提示，不弹菜单
+                    if (state.tabs.size > 1) {
+                        tabMenu = TabMenuTarget(id, left)
+                    } else {
+                        actions.onTabClose(id)
+                    }
+                },
+                onTabNew = actions::onTabNew,
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 20.dp)
+                    .align(Alignment.TopStart)
+                    .offset(y = statusTop + TabBoxSpec.StripTopPad)
+                    .fillMaxWidth()
+                    .height(TabBoxSpec.TabHeight),
+            )
+            TabBoxStrokeLayer(geometry, stripState, Modifier.fillMaxSize())
+
+            // ── 最上层：盒内浮层（菜单 / 对话框 / 进度，都必须在捕获层之外）──
+            // 锚点仍是窗口坐标，只在绘制时裁到包围盒内
+            Box(Modifier.fillMaxSize().clipToTabBox(geometry)) {
+                // 菜单展开时不被遮罩压暗，悬浮条仍画在它下面但按钮照常可点（HUD 在盒内、菜单层在盒外之上）
+                GlassMenuLayer(
+                    backdrop = backdrop,
+                    menu = state.menu,
+                    onAction = actions::onMenuAction,
+                    onDismiss = actions::onMenuDismissed,
+                )
+                GlassDialogLayer(
+                    backdrop = backdrop,
+                    dialog = state.dialog,
+                    onConfirm = actions::onDialogConfirm,
+                    onDismiss = actions::onDialogDismiss,
+                    onSettingsToggle = actions::onToggleShowHidden,
+                    onZipConfirm = actions::onZipConfirm,
+                    onUnzipConfirm = actions::onUnzipConfirm,
+                    onPickDir = actions::onPickDir,
+                    onDirEnter = actions::onDirEnter,
+                    onDirUp = actions::onDirUp,
+                    onDirConfirm = actions::onDirConfirm,
+                    onDirCancel = actions::onDirCancel,
+                )
+                GlassProgressLayer(backdrop = backdrop, progress = state.progress)
+            }
+
+            // ── 标签长按菜单：压在一切之上 ──
+            TabCloseMenuLayer(
+                backdrop = backdrop,
+                target = tabMenu,
+                topPx = geometry.boxTopPx + with(density) { 6.dp.toPx() },
+                screenWidthPx = geometry.widthPx,
+                onClose = { tabMenu = null },
+                onAction = { closeOthers ->
+                    val id = tabMenu?.id
+                    tabMenu = null
+                    if (id != null) {
+                        if (closeOthers) actions.onTabCloseOthers(id) else actions.onTabClose(id)
+                    }
+                },
             )
         }
-        GlassDialogLayer(
-            backdrop = backdrop,
-            dialog = state.dialog,
-            onConfirm = actions::onDialogConfirm,
-            onDismiss = actions::onDialogDismiss,
-            onSettingsToggle = actions::onToggleShowHidden,
-            onZipConfirm = actions::onZipConfirm,
-            onUnzipConfirm = actions::onUnzipConfirm,
-            onPickDir = actions::onPickDir,
-            onDirEnter = actions::onDirEnter,
-            onDirUp = actions::onDirUp,
-            onDirConfirm = actions::onDirConfirm,
-            onDirCancel = actions::onDirCancel,
-        )
-        GlassProgressLayer(backdrop = backdrop, progress = state.progress)
     }
 }
 
-/** 顶栏单行玻璃条占位（上 6 + 条 44 + 12 缓冲）；剪贴板条出现时再让出一行。 */
-private val TopBarsHeight = 62.dp
-private val ClipboardBarExtra = 50.dp
-
-/**
- * 页面渐变底：给玻璃提供"可透的底料"，纯平色会让玻璃看起来像塑料。
- *
- * v1.26.0：两套底料。浅色与 1.25.5 完全一致；深色用深蓝黑渐变（#14161A → #1A1C22 → #131519），
- * 让深色下的白膜玻璃有明暗层次、不至于糊成一块灰。
- */
-@Composable
-private fun pageBackground(): Brush {
-    val colors = if (isSystemInDarkTheme()) {
-        listOf(
-            Color(0xFF14161A),
-            Color(0xFF1A1C22),
-            Color(0xFF131519),
-        )
-    } else {
-        listOf(
-            Color(0xFFEAF1FA),
-            Color(0xFFF6F1FA),
-            Color(0xFFE8F2F8),
-        )
-    }
-    return Brush.linearGradient(
-        colors = colors,
-        start = Offset(0f, 0f),
-        end = Offset(1400f, 2400f)
-    )
+/** 把绘制裁到包围盒的圆角矩形内（事件分发不变）：盒内浮层的遮罩与卡片都出不了盒子。 */
+private fun Modifier.clipToTabBox(g: TabBoxGeometry): Modifier = drawWithContent {
+    clipPath(g.boxPath()) { this@drawWithContent.drawContent() }
 }
 
 @Composable
@@ -364,7 +517,7 @@ private fun FileRecycler(
 }
 
 @Composable
-private fun EmptyState(listEmpty: Boolean, searchEmpty: Boolean) {
+private fun EmptyState(listEmpty: Boolean, searchEmpty: Boolean, bottomInset: Dp = 0.dp) {
     val emptyAlpha by animateFloatAsState(if (listEmpty) 1f else 0f, tween(200), label = "emptyAlpha")
     if (emptyAlpha > 0.01f) {
         Box(
@@ -372,7 +525,8 @@ private fun EmptyState(listEmpty: Boolean, searchEmpty: Boolean) {
                 .fillMaxSize()
                 .graphicsLayer { this.alpha = emptyAlpha }
                 // 顶部玻璃条会盖住列表顶端，空态文字相应下沉
-                .padding(top = TopBarsHeight),
+                // 底部让出原盒底到屏幕底的距离，空态中心保持在原盒内容区中心
+                .padding(top = TabBoxSpec.BoxListTopPad, bottom = bottomInset),
             contentAlignment = Alignment.Center
         ) {
             // 两种空态：搜索有词但一条没匹配上 →「没有匹配的文件」；
@@ -387,24 +541,47 @@ private fun EmptyState(listEmpty: Boolean, searchEmpty: Boolean) {
     }
 }
 
-// ───────────────────────── 顶栏（返回 + 面包屑 + 新建 / 搜索 / 设置 / 排序） ─────────────────────────
+// ───────────────────────── 顶栏（面包屑 + 新建 / 搜索 / 设置 / 排序） ─────────────────────────
 
 /** 顶栏单行高度：常态顶栏条与搜索胶囊同高（展开时两者严格重合，不会跳高度）。 */
 private val NavBarHeight = 44.dp
 
 /**
- * 搜索胶囊完全收起时的宽度 = 顶栏图标键的格子宽（[GlassIconKey] 默认 `size = 40.dp`）。
- * 与放大镜热区同宽：p = 0 时胶囊正好压在图标格上，不会右侧多出 4dp 压到「设置」键。
+ * 顶栏 / 剪贴板条 距包围盒边缘的留白（四边统一）。
+ * 由 BoxMargin（4dp）放大到 8dp——条太贴盒沿会显得局促；宽度随之收窄 8dp。
+ * [TabBoxSpec.BoxListTopPad] = 8 + 44 + 12 同步跟着改。
  */
-private val SearchCollapsedWidth = 40.dp
+private val TopNavInset = 8.dp
+
+/**
+ * 顶栏右侧 4 个动作键的宽度修正：`GlassIconKey` 默认是 40dp 方键，这里只把宽度收窄到 36dp、
+ * 高度仍 40dp（Compose modifier 顺序：外层 `width(36.dp)` 收紧约束，内层 `size(40.dp)` 的 40
+ * 被夹进 36 宽 → 实得 36×40）。图标间视觉空白 40−20=20dp → 36−20=16dp，4 键共让出 16dp 给面包屑。
+ */
+private val TopNavKeyModifier = Modifier.width(36.dp)
+
+/**
+ * 搜索胶囊完全收起时的宽度 = 顶栏搜索键的格子宽（[TopNavKeyModifier]：宽 36dp、高 40dp）。
+ * 与放大镜热区同宽：p = 0 时胶囊正好压在图标格上，不会比图标格多出 4dp 而压到「设置」键。
+ */
+private val SearchCollapsedWidth = 36.dp
 
 /** 搜索内容在进度 p 的 0.35 → 1 段淡入（窄胶囊时圆头会把文字切掉）。 */
 private const val SearchContentFadeStart = 0.35f
 
 /**
+ * 顶栏 / 剪贴板条 / 搜索胶囊 共用的条膜色：浅色走 [GlassSpec.TINT_ARGB_BAR]（0xA6 白），
+ * 深色仍走 [GlassSpec.TINT_ARGB_DARK]（20% 白）。
+ * 0x0A 膜太透、字发虚 → 这两条改用 0xA6（65% 白）膜，字更清晰。
+ */
+@Composable
+private fun barGlassTint(): Color =
+    if (isSystemInDarkTheme()) Color(GlassSpec.TINT_ARGB_DARK) else Color(GlassSpec.TINT_ARGB_BAR)
+
+/**
  * 胶囊整体的透明度窗口（进度 p）：
  * p ≥ [SearchCapsuleFadeTo]（0.08）全实，p ≤ [SearchCapsuleFadeFrom]（0.02）全透明，
- * 中间 0.06 的行程里溶掉。这一段胶囊宽约 46~64dp（p=0.02 时 46dp、p=0.08 时 64dp），
+ * 中间 0.06 的行程里溶掉。这一段胶囊宽约 43~63dp（384dp 屏：p=0.02 时约 43dp、p=0.08 时约 63dp），
  * 基本还压在放大镜格里，不会拖成"顶栏已经回来、右上角还有一块亮斑在慢慢化掉"的尾巴。
  */
 private const val SearchCapsuleFadeFrom = 0.02f
@@ -452,7 +629,7 @@ private fun capsuleFrame(
 }
 
 /**
- * 单行顶栏：返回键在面包屑左边，新建 / 搜索 / 设置 / 排序贴最右。
+ * 单行顶栏：面包屑在左，新建 / 搜索 / 设置 / 排序贴最右。
  * 一条玻璃胶囊装下全部动作；面包屑超宽时在中段横向滚动，两端按钮固定。
  *
  * 搜索（v1.25.0）：放大镜与其它顶栏键同款（[GlassIconKey]），与「设置」同一档排在它左边。
@@ -567,15 +744,9 @@ private fun TopNavGlass(
             GlassBar(
                 backdrop = backdrop,
                 modifier = Modifier.height(NavBarHeight),
+                tint = barGlassTint(),
                 horizontalPadding = 2.dp
             ) {
-                GlassIconKey(
-                    iconRes = R.drawable.ic_arrow_up,
-                    onClick = actions::onGoUp,
-                    enabled = state.canGoUp,
-                    backdrop = backdrop,
-                    contentDescription = "上级目录"
-                )
                 Row(
                     Modifier
                         .weight(1f)
@@ -608,6 +779,7 @@ private fun TopNavGlass(
                     iconRes = R.drawable.ic_new_folder,
                     onClick = actions::onNewFolder,
                     backdrop = backdrop,
+                    modifier = TopNavKeyModifier,
                     contentDescription = "新建文件夹"
                 )
                 // 放大镜：位于「设置」左边。节点自身位置 = 胶囊展开的起点
@@ -621,6 +793,7 @@ private fun TopNavGlass(
                         imageVector = Icons.Filled.Search,
                         onClick = actions::onSearchOpen,
                         backdrop = backdrop,
+                        modifier = TopNavKeyModifier,
                         contentDescription = "搜索当前文件夹"
                     )
                 }
@@ -628,6 +801,7 @@ private fun TopNavGlass(
                     iconRes = R.drawable.ic_settings,
                     onClick = actions::onSettingsClick,
                     backdrop = backdrop,
+                    modifier = TopNavKeyModifier,
                     contentDescription = "设置"
                 )
                 Box(
@@ -642,6 +816,7 @@ private fun TopNavGlass(
                         iconRes = R.drawable.ic_more,
                         onClick = { actions.onSortClick(sortAnchorRect) },
                         backdrop = backdrop,
+                        modifier = TopNavKeyModifier,
                         contentDescription = "排序"
                     )
                 }
@@ -668,7 +843,7 @@ private fun TopNavGlass(
  *
  * 几何：单一进度 p 驱动，两端同时向外扩——
  *   左边界 x(p) = 放大镜左边界 × (1 − p)
- *   宽度   w(p) = 40dp + (顶栏宽 − 40dp) × p
+ *   宽度   w(p) = 36dp + (顶栏宽 − 36dp) × p
  * p = 1 时正好铺满整条顶栏；收起是同一个函数的反向，没有第二套参数。
  * **几何与整体透明度统一由 [capsuleFrame] 算**：顶栏「挖洞」用的是同一份结果，
  * 洞的矩形必须和这里逐帧重合（v1.25.3）。
@@ -679,7 +854,7 @@ private fun TopNavGlass(
  * 闪烁修复的其余口径：
  *  - 玻璃件**没有可用的透明度通道**（库的 layerBlock 只吃 rotation/scale，alpha 静默忽略），
  *    胶囊的淡出只能走外层 `graphicsLayer { alpha }`：白雾在这个尺度先接受——
- *    它只在 p ∈ [0.02, 0.08] 的约 4 帧里出现、区域只有 46~64dp、且压在放大镜键上；
+ *    它只在 p ∈ [0.02, 0.08] 的约 4 帧里出现、区域只有 43~63dp、且压在放大镜键上；
  *    真机若仍显眼，再改成"宽度收尾缩到 0"取代淡出；
  *  - 内容节点到 p ≈ 0 才拆、键盘在关闭瞬间主动收，关闭动画中段不再有
  *    "销毁输入框 → 焦点丢失 → 键盘收起 → 重排" 的一次性事件。
@@ -729,12 +904,13 @@ private fun SearchCapsule(
             // 而玻璃件没有任何其它透明度通道。白雾代价在这个尺度先接受：
             // 窗口只有约 4 帧、区域 40~64dp、且压在放大镜键上（见 KDoc）。
             .graphicsLayer { alpha = capsuleAlpha }
-            // 玻璃参数沿用项目口径：tint 0x0AFFFFFF / blur 2.5dp / lens(12,24)，不加描边
+            // 玻璃参数沿用项目口径：blur 2.5dp / lens(12,24)，不加描边；膜色同顶栏 barGlassTint()（0xA6）
             // 胶囊关掉自己的外阴影：它与顶栏玻璃的外阴影位置重叠，两层叠出双层暗晕；
             // 顶栏那层已按阴影余量保留（见 TopNavGlass 的 drawWithContent 注释）
             .glassSurface(
                 backdrop = backdrop,
                 shape = SearchCapsuleShape,
+                tint = barGlassTint(),
                 shadow = { Shadow.Default.copy(radius = 0.dp, alpha = 0f) },
             )
             // 裁掉窄胶囊时溢出的文字（玻璃由 drawBackdrop 按 shape 画，不受这个 clip 影响）
@@ -848,7 +1024,7 @@ private fun ClipboardGlass(
     GlassBar(
         backdrop = backdrop,
         modifier = Modifier.height(44.dp),
-        // 膜色走默认（浅 4% 白 / 深 20% 白），与顶栏同口径
+        tint = barGlassTint(),   // 与顶栏同膜色（0xA6 白，字更清晰）
     ) {
         Text(
             label,

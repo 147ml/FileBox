@@ -112,6 +112,11 @@ object GlassSpec {
      * 已否决黑膜 + 重模糊的路子（显脏）。只换膜色，blur / lens / 圆角一律不动。
      */
     const val TINT_ARGB_DARK = 0x33FFFFFF
+    /**
+     * 顶栏 / 剪贴板条 / 搜索胶囊 的白膜：0xA6（65% 白）。
+     * 0x0A 膜太透、字发虚 → 顶栏两条用 0xA6（65% 白）膜，字更清晰；深色仍用 [TINT_ARGB_DARK]。
+     */
+    const val TINT_ARGB_BAR = 0xA6FFFFFF
     const val BAR_CORNER_DP = 16f
 
     const val PRESS_SPRING_DAMPING = 0.5f

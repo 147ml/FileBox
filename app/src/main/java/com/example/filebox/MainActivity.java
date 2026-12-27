@@ -18,6 +18,7 @@ import android.widget.Toast;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
+import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.example.filebox.ui.Crumb;
@@ -29,11 +30,15 @@ import com.example.filebox.ui.HudUi;
 import com.example.filebox.ui.MenuItemUi;
 import com.example.filebox.ui.MenuUi;
 import com.example.filebox.ui.ProgressUi;
+import com.example.filebox.ui.TabUi;
 
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZFile;
 import org.apache.commons.compress.archivers.sevenz.SevenZMethod;
 import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -71,9 +76,15 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private static final String KEY_CURRENT_PATH = "current_path";
     private static final String KEY_SORT_MODE = "sort_mode";
     private static final String KEY_SHOW_HIDDEN = "show_hidden";
+    /** 多标签持久化：tabs_json（[{"id":1,"path":"…"},…]]）+ active_tab_id。 */
+    private static final String KEY_TABS_JSON = "tabs_json";
+    private static final String KEY_ACTIVE_TAB_ID = "active_tab_id";
+    /** 存储根目录的显示名：根目录 File.getName() 是 "0"，标签标题与面包屑根节点统一显示它。 */
+    private static final String ROOT_LABEL = "内部存储";
 
     private FileAdapter adapter;
     private SharedPreferences prefs;
+    /** 当前（= 活动标签的）目录，见 [tabs]。 */
     private File currentDir;
     /** 交给列表（RecyclerView）的最终列表 = 目录内容按搜索词过滤后的结果。 */
     private final List<File> fileList = new ArrayList<>();
@@ -83,7 +94,31 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
      * 又会和磁盘状态打架（刚改名/刚删的文件会来回跳）。
      */
     private final List<File> allFiles = new ArrayList<>();
-    private final Set<File> selectedFiles = new HashSet<>();
+    /** 当前标签的选中集（直接引用活动标签自己的集合，切标签时换引用，见 [activateTab]）。 */
+    private Set<File> selectedFiles = new HashSet<>();
+
+    // ── 多标签页（v1.37.0）：每个标签独立记住目录 / 选中 / 滚动位置 ──
+
+    /** 一个标签页：目录路径 + 它自己的选中集与列表滚动位置。 */
+    private static final class Tab {
+        final int id;
+        String path;
+        final HashSet<File> selected = new HashSet<>();
+        /** 列表滚动位置：LinearLayoutManager 首个可见项 + 相对顶部内边距的偏移。-1 = 顶部。 */
+        int scrollPos = -1;
+        int scrollOffset = 0;
+
+        Tab(int id, String path) {
+            this.id = id;
+            this.path = path;
+        }
+    }
+
+    /** 标签列表（至少一条）。id 自增分配，永不复用被关掉的 id。 */
+    private final ArrayList<Tab> tabs = new ArrayList<>();
+    private int activeTabId = -1;
+    private int nextTabId = 1;
+
     private FileBoxUiState ui;
     private RecyclerView recyclerView;
 
@@ -130,6 +165,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private static final int DLG_UNZIP_CONFLICT = 10;
     /** 待保存分享文件时点了已有文件：确认是否覆盖（确认后以该文件名保存）。 */
     private static final int DLG_SHARE_OVERWRITE = 11;
+    /** 「压缩分享」压缩完成后：先重命名压缩包，确认后才走系统分享。 */
+    private static final int DLG_ZIP_SHARE_RENAME = 12;
     private int dialogKind = DLG_NONE;
     /**
      * 对话框「打开次数」计数：每次真正打开（新建/重命名/分享命名）自增一次，
@@ -153,6 +190,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private boolean dirPickerForUnzip;
     /** 待解压的压缩包（打开解压对话框时记住）。 */
     private File pendingArchive;
+    /** 「压缩分享」刚压好的缓存包：等用户在重命名框里确认（或取消）后才分享。 */
+    private File pendingShareZip;
     /** 待决策的解压冲突：压缩包 / 目标目录 / 解压对话框里填的名字。选完即清（onDialogDismiss 兜底）。 */
     private File pendingUnzipArchive;
     private File pendingUnzipDestDir;
@@ -191,6 +230,9 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
 
         ui = new FileBoxUiState();
         ui.setSortMode(sortMode);
+        // 先从 prefs 恢复多标签状态并同步给 UI（真正加载目录在下面）
+        restoreTabsState();
+        refreshTabsUi();
 
         setupEdgeToEdge();
 
@@ -216,13 +258,11 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             handleIntent(getIntent());
         }
 
-        if (pendingShareUris == null) {
-            String savedPath = prefs.getString(KEY_CURRENT_PATH, null);
-            if (savedPath != null && new File(savedPath).exists()) {
-                loadDirectory(new File(savedPath));
-            } else if (Environment.isExternalStorageManager() || Build.VERSION.SDK_INT < 30) {
-                loadDirectory(Environment.getExternalStorageDirectory());
-            }
+        // 加载活动标签的目录（冷启动照旧播一次条目入场动画）。标签全部无效时
+        // restoreTabsState 已回落到老的 KEY_CURRENT_PATH → 存储根（建 1 个标签）。
+        Tab active = activeTab();
+        if (active != null) {
+            activateTab(active, true);
         }
     }
 
@@ -249,13 +289,16 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     @Override
     protected void onResume() {
         super.onResume();
-        if (currentDir == null || !currentDir.exists() || !currentDir.canRead()) {
-            String savedPath = prefs.getString(KEY_CURRENT_PATH, null);
-            if (savedPath != null && new File(savedPath).exists()) {
-                loadDirectory(new File(savedPath), false);
-            } else {
-                loadDirectory(Environment.getExternalStorageDirectory(), false);
+        Tab tab = activeTab();
+        if (tab == null || currentDir == null || !currentDir.exists() || !currentDir.canRead()) {
+            // 兜底恢复（活动标签的目录被删/不可用）：重新校验标签（丢弃失效路径、active 兜底），
+            // 再加载活动标签目录，不播入场动画
+            restoreTabsState();
+            tab = activeTab();
+            if (tab != null) {
+                activateTab(tab, false);
             }
+            refreshTabsUi();
         } else {
             // 切回前台：只刷新数据，不重放入场动画
             adapter.suppressAnimation = true;
@@ -337,7 +380,283 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
                 }
             }
 
+            @Override
+            public void onScrolled(RecyclerView r, int dx, int dy) {
+                // 滚动位置随时记到活动标签上：切走再切回，列表停在原处
+                rememberListScroll();
+            }
         });
+    }
+
+    // ═══════════════ 多标签页（FileBoxActions → 业务） ═══════════════
+
+    @Override
+    public void onTabClick(int id) {
+        if (id == activeTabId) return;
+        Tab tab = findTab(id);
+        if (tab == null) return;
+        // 离开的标签：记住滚动位置；选中集本来就存在它自己身上，原样留着
+        rememberListScroll();
+        clearTransientTabState();
+        activateTab(tab, false);
+        saveTabs();
+        refreshTabsUi();
+    }
+
+    @Override
+    public void onTabNew() {
+        File root = Environment.getExternalStorageDirectory();
+        rememberListScroll();
+        clearTransientTabState();
+        Tab tab = new Tab(nextTabId++, root != null ? root.getAbsolutePath() : null);
+        tabs.add(tab);
+        // 新标签打开：列表播一次入场，和新建一个页面的方向感一致
+        activateTab(tab, true);
+        saveTabs();
+        refreshTabsUi();
+    }
+
+    @Override
+    public void onTabClose(int id) {
+        // 只剩 1 个标签时没有可关的东西
+        if (tabs.size() <= 1) {
+            Toast.makeText(this, "至少保留一个标签页", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int idx = indexOfTab(id);
+        if (idx < 0) return;
+        boolean wasActive = (id == activeTabId);
+        tabs.remove(idx);
+        if (wasActive) {
+            // 优先切到右邻（删除后原下标位置就是右邻）；没有右邻取左邻
+            clearTransientTabState();
+            activateTab(tabs.get(Math.min(idx, tabs.size() - 1)), false);
+        }
+        saveTabs();
+        refreshTabsUi();
+    }
+
+    @Override
+    public void onTabCloseOthers(int id) {
+        Tab keep = findTab(id);
+        if (keep == null) return;
+        if (tabs.size() > 1) {
+            tabs.clear();
+            tabs.add(keep);
+        }
+        if (activeTabId != id) {
+            clearTransientTabState();
+            activateTab(keep, false);
+        }
+        saveTabs();
+        refreshTabsUi();
+    }
+
+    // ═══════════════ 多标签页（状态 / 持久化 / 启动恢复） ═══════════════
+
+    private int indexOfTab(int id) {
+        for (int i = 0; i < tabs.size(); i++) {
+            if (tabs.get(i).id == id) return i;
+        }
+        return -1;
+    }
+
+    private Tab findTab(int id) {
+        int idx = indexOfTab(id);
+        return idx < 0 ? null : tabs.get(idx);
+    }
+
+    private Tab activeTab() {
+        return findTab(activeTabId);
+    }
+
+    /** 标签路径是否仍可用：在存储根内、存在、是目录、可读。 */
+    private boolean isValidTabDirectory(File dir) {
+        // 不加 canExecute()：Android 的 FUSE 文件系统上外部存储目录的 execute 位
+        // 并不稳定（可能为 false），一旦误判会把用户的标签全丢掉。
+        return dir != null
+                && isInsideStorageRoot(dir)
+                && dir.exists()
+                && dir.isDirectory()
+                && dir.canRead();
+    }
+
+    /**
+     * 标签标题 = 该标签当前目录的目录名；存储根与名字为空时用「内部存储」。
+     * 与面包屑根节点同一口径（[ROOT_LABEL]）。
+     */
+    private String tabTitle(String path) {
+        if (path == null) return ROOT_LABEL;
+        File root = Environment.getExternalStorageDirectory();
+        // 存储根本身的 getName() 是 "0"
+        if (root != null && path.equals(root.getAbsolutePath())) return ROOT_LABEL;
+        String name = new File(path).getName();
+        return (name == null || name.isEmpty()) ? ROOT_LABEL : name;
+    }
+
+    /** 把当前标签列表 + active 同步给 Compose（列表 / 路径 / active 变化都要调）。 */
+    private void refreshTabsUi() {
+        if (ui == null) return;
+        List<TabUi> list = new ArrayList<>(tabs.size());
+        for (Tab t : tabs) {
+            list.add(new TabUi(t.id, tabTitle(t.path), t.id == activeTabId));
+        }
+        ui.setTabs(list);
+    }
+
+    /**
+     * 切到指定标签：当前目录 / 选中集换成它的，列表按它记住的滚动位置重排。
+     * 目录在运行期被删 / 改名时回落到存储根并改写该标签路径，避免停在上一个目录。
+     *
+     * @param animate 是否播条目入场动画（新建标签 / 冷启动播，切换与关闭后落位不播）
+     */
+    private void activateTab(Tab tab, boolean animate) {
+        activeTabId = tab.id;
+        File dir = tab.path == null ? null : new File(tab.path);
+        if (!isValidTabDirectory(dir)) {
+            dir = Environment.getExternalStorageDirectory();
+            tab.path = dir == null ? null : dir.getAbsolutePath();
+        }
+        currentDir = dir;
+        selectedFiles = tab.selected;
+        // 先把滚动位置排进布局的待处理项，再换数据：数据变化后的那一次布局直接从它起排，
+        // 不会先按旧位置排一帧再跳
+        restoreListScroll(tab);
+        updateBreadcrumb();
+        adapter.suppressAnimation = !animate;
+        refreshFiles();
+        adapter.suppressAnimation = false;
+        adapter.setSelectedFiles(new HashSet<>(selectedFiles));
+        syncSelectionUi();
+    }
+
+    /** 切标签前清掉临时状态：菜单收起、搜索退出。选中集留在各自的标签里。 */
+    private void clearTransientTabState() {
+        ui.setMenu(null);
+        lastMenuAnchorFile = null;
+        if (ui.getSearchOpen() || !searchQuery.isEmpty()) {
+            clearSearchState();
+        }
+    }
+
+    /** 把列表当前滚动位置记到活动标签上。 */
+    private void rememberListScroll() {
+        Tab tab = activeTab();
+        if (tab == null || recyclerView == null) return;
+        RecyclerView.LayoutManager lm = recyclerView.getLayoutManager();
+        if (!(lm instanceof LinearLayoutManager)) return;
+        LinearLayoutManager llm = (LinearLayoutManager) lm;
+        int pos = llm.findFirstVisibleItemPosition();
+        if (pos == RecyclerView.NO_POSITION) return;
+        View child = llm.findViewByPosition(pos);
+        tab.scrollPos = pos;
+        // scrollToPositionWithOffset 的偏移相对顶部内边距，这里按同一定义记
+        tab.scrollOffset = child == null ? 0 : child.getTop() - recyclerView.getPaddingTop();
+    }
+
+    /**
+     * 让活动标签记住的滚动位置在**下一次布局**生效（顶部 = 第 0 项）。
+     * 必须在 adapter.submitList 之前调：待处理锚点会在换数据后的那次布局里被消费。
+     */
+    private void restoreListScroll(Tab tab) {
+        if (recyclerView == null) return;
+        RecyclerView.LayoutManager lm = recyclerView.getLayoutManager();
+        if (!(lm instanceof LinearLayoutManager)) return;
+        int pos = Math.max(0, tab.scrollPos);
+        int offset = tab.scrollPos < 0 ? 0 : tab.scrollOffset;
+        ((LinearLayoutManager) lm).scrollToPositionWithOffset(pos, offset);
+    }
+
+    /**
+     * 持久化：tabs_json（[{"id":1,"path":"…"},…]）、active_tab_id（int），
+     * 并照旧把 KEY_CURRENT_PATH 同步成活动标签路径（兼容单标签时代的老逻辑）。
+     */
+    private void saveTabs() {
+        JSONArray arr = new JSONArray();
+        for (Tab t : tabs) {
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("id", t.id);
+                if (t.path != null) obj.put("path", t.path);
+                arr.put(obj);
+            } catch (JSONException e) {
+                // 键名固定非空，实际不会抛；真出错只跳过这一项，不影响其它标签
+            }
+        }
+        SharedPreferences.Editor ed = prefs.edit();
+        ed.putString(KEY_TABS_JSON, arr.toString());
+        ed.putInt(KEY_ACTIVE_TAB_ID, activeTabId);
+        Tab active = activeTab();
+        if (active != null && active.path != null) {
+            ed.putString(KEY_CURRENT_PATH, active.path);
+        }
+        ed.apply();
+    }
+
+    /**
+     * 从 prefs 恢复标签列表（只恢复状态，不加载目录）：
+     *  - 无效路径（不存在 / 不可读 / 不在存储根下）的标签丢弃；
+     *  - 全部丢弃（或老版本只有 KEY_CURRENT_PATH 没有 tabs_json）→ 回落老逻辑：
+     *    KEY_CURRENT_PATH 有效就用它，否则存储根，建 1 个 id=1 的标签；
+     *  - active_tab_id 不在有效标签里 → 取第一个；
+     *  - nextTabId = 已有最大 id + 1（且不低于运行期已分配过的值，单调递增不回退）。
+     */
+    private void restoreTabsState() {
+        ArrayList<Tab> restored = new ArrayList<>();
+        String json = prefs.getString(KEY_TABS_JSON, null);
+        if (json != null && !json.isEmpty()) {
+            try {
+                JSONArray arr = new JSONArray(json);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    if (obj == null) continue;
+                    int id = obj.optInt("id", -1);
+                    String path = obj.optString("path", null);
+                    if (id <= 0 || path == null || containsTabId(restored, id)) continue;
+                    File dir = new File(path);
+                    if (!isValidTabDirectory(dir)) continue;
+                    restored.add(new Tab(id, dir.getAbsolutePath()));
+                }
+            } catch (JSONException e) {
+                // 损坏的 tabs_json：当作没有标签，走下面的老逻辑回落
+                restored.clear();
+            }
+        }
+
+        int active = prefs.getInt(KEY_ACTIVE_TAB_ID, -1);
+        if (restored.isEmpty()) {
+            File fallback = null;
+            String savedPath = prefs.getString(KEY_CURRENT_PATH, null);
+            if (savedPath != null && isValidTabDirectory(new File(savedPath))) {
+                fallback = new File(savedPath);
+            }
+            if (fallback == null) fallback = Environment.getExternalStorageDirectory();
+            if (fallback != null) {
+                restored.add(new Tab(1, fallback.getAbsolutePath()));
+                active = 1;
+            }
+        }
+
+        int maxId = 0;
+        for (Tab t : restored) maxId = Math.max(maxId, t.id);
+
+        tabs.clear();
+        tabs.addAll(restored);
+        if (restored.isEmpty()) {
+            activeTabId = -1;
+        } else if (indexOfTab(active) < 0) {
+            activeTabId = restored.get(0).id;
+        } else {
+            activeTabId = active;
+        }
+        nextTabId = Math.max(nextTabId, maxId + 1);
+    }
+
+    private static boolean containsTabId(ArrayList<Tab> list, int id) {
+        for (Tab t : list) {
+            if (t.id == id) return true;
+        }
+        return false;
     }
 
     @Override
@@ -749,6 +1068,39 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             }
             doRename(file, target);
         }
+
+        if (dialogKind == DLG_ZIP_SHARE_RENAME) {
+            File zip = pendingShareZip;
+            String name = text == null ? "" : text.trim();
+            if (zip == null || !zip.exists()) {
+                pendingShareZip = null;
+                dialogKind = DLG_NONE;
+                ui.setDialog(null);
+                Toast.makeText(this, "压缩包已不存在", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (name.isEmpty()) {
+                ui.setDialog(zipShareRenameDialog(zip, "请输入名称"));
+                return;
+            }
+            if (name.contains("/")) {
+                ui.setDialog(zipShareRenameDialog(zip, "名称不能包含 /"));
+                return;
+            }
+            File target = new File(zip.getParentFile(), name);
+            if (!target.equals(zip)) {
+                // 缓存目录里已有同名文件（上次分享的残留）：直接覆盖
+                if (target.exists()) target.delete();
+                if (!zip.renameTo(target)) {
+                    ui.setDialog(zipShareRenameDialog(zip, "重命名失败"));
+                    return;
+                }
+            }
+            pendingShareZip = null;
+            dialogKind = DLG_NONE;
+            ui.setDialog(null);
+            shareZip(target);
+        }
     }
 
     @Override
@@ -762,6 +1114,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         pendingDestDialog = null;
         dirPickerCurrent = null;
         pendingArchive = null;
+        // 取消压缩分享的重命名框：放弃本次分享（缓存包留着不管）
+        pendingShareZip = null;
         // 取消解压冲突：放弃本次解压，新增快照一并清掉（不影响上面的 pendingArchive 既有语义）
         pendingUnzipArchive = null;
         pendingUnzipDestDir = null;
@@ -799,7 +1153,9 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         for (int i = 0; i < pathSegments.size(); i++) {
             File seg = pathSegments.get(i);
             boolean isLast = i == pathSegments.size() - 1;
-            crumbs.add(new Crumb(seg, seg.getName(), isLast));
+            // 根目录的 getName() 是 "0"：显示名与标签标题统一用「内部存储」
+            String label = seg.equals(root) ? ROOT_LABEL : seg.getName();
+            crumbs.add(new Crumb(seg, label, isLast));
         }
         ui.setBreadcrumbs(crumbs);
         File parent = currentDir.getParentFile();
@@ -830,9 +1186,22 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         if (ui.getSearchOpen() && !dir.equals(currentDir)) {
             clearSearchState();
         }
+        boolean dirChanged = !dir.equals(currentDir);
         currentDir = dir;
         prefs.edit().putString(KEY_CURRENT_PATH, dir.getAbsolutePath()).apply();
+        // 路径写回活动标签（标签标题跟着变）；换目录从顶部看起，并把滚动位置排进下一次布局
+        Tab tab = activeTab();
+        if (tab != null) {
+            tab.path = dir.getAbsolutePath();
+            if (dirChanged) {
+                tab.scrollPos = -1;
+                tab.scrollOffset = 0;
+                restoreListScroll(tab);
+            }
+        }
         updateBreadcrumb();
+        refreshTabsUi();
+        saveTabs();
         adapter.suppressAnimation = !animate;
         refreshFiles();
         adapter.suppressAnimation = false;
@@ -1964,12 +2333,33 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             protected void onPostExecute(File result) {
                 hideProgress();
                 if (result != null && result.exists()) {
-                    shareZip(result);
+                    // 压缩完先弹重命名框，确认后才分享
+                    promptZipShareRename(result);
                 } else {
                     Toast.makeText(MainActivity.this, "压缩失败", Toast.LENGTH_SHORT).show();
                 }
             }
         }.execute();
+    }
+
+    /**
+     * 「压缩分享」压缩完成后：先弹重命名框（默认当前缓存包名），确认后才走系统分享。
+     * 取消 = 放弃本次分享。
+     */
+    private void promptZipShareRename(File zip) {
+        pendingShareZip = zip;
+        dialogKind = DLG_ZIP_SHARE_RENAME;
+        dialogNonce++;
+        ui.setDialog(zipShareRenameDialog(zip, null));
+    }
+
+    /** 压缩分享的重命名框：主名/后缀两个输入框（与重命名同一套 DialogUi.Rename） */
+    private DialogUi.Rename zipShareRenameDialog(File zip, String error) {
+        String name = zip.getName();
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot + 1) : "";
+        return new DialogUi.Rename(base, ext, error, "重命名压缩包", dialogNonce);
     }
 
     private void addToZip(ZipOutputStream zos, File file, String entryName, byte[] buf,
@@ -2045,12 +2435,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             // 保存按钮就会莫名出现。URI 已提取到 pendingShareUris，原 Intent 不再需要；
             // 用替换引用而非改原对象内容，避免动到 task 里持久化的启动 Intent。
             setIntent(new Intent());
-            String savedPath = prefs.getString(KEY_CURRENT_PATH, null);
-            if (savedPath != null && new File(savedPath).exists()) {
-                loadDirectory(new File(savedPath));
-            } else {
-                loadDirectory(Environment.getExternalStorageDirectory());
-            }
+            // 收到分享不改变当前标签的目录：保存到哪个目录由用户在各标签间切换决定，
+            // 活动标签的目录在 onCreate 里已经加载（onNewIntent 时它本来就显示着）
         }
         updateSaveButton();
     }

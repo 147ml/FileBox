@@ -19,6 +19,12 @@ import java.io.File
 /** 面包屑一段（dir 为空 = 不可点击的根前缀）。 */
 data class Crumb(val dir: File, val label: String, val current: Boolean)
 
+/**
+ * 标签页一条（业务侧给）。[id] 由 MainActivity 分配、标签生命期内不变，UI 动画用它当 key；
+ * [title] 是该标签当前目录的显示名；[active] 标记当前激活的那个。
+ */
+data class TabUi(val id: Int, val title: String, val active: Boolean)
+
 /** 上下文菜单一行。 */
 data class MenuItemUi @JvmOverloads constructor(
     val id: String,
@@ -169,6 +175,8 @@ class FileBoxUiState {
     var breadcrumbs by mutableStateOf<List<Crumb>>(emptyList())
     /** 是否还能返回上级（已到存储根 = false）：顶栏返回键据此置灰 */
     var canGoUp by mutableStateOf(false)
+    /** 标签条数据（至少一条）。切换 / 新建 / 关闭后整表替换。 */
+    var tabs by mutableStateOf<List<TabUi>>(emptyList())
     var listEmpty by mutableStateOf(false)
 
     /**
@@ -219,6 +227,20 @@ class FileBoxUiState {
 interface FileBoxActions {
     /** RecyclerView 首次创建完成（Activity 在此挂 adapter / 滚动监听 / 内边距）。 */
     fun onRecyclerReady(recyclerView: RecyclerView)
+
+    // ── 多标签页 ──
+
+    /** 点标签：切到该标签（各自记住目录 / 滚动 / 选中）。 */
+    fun onTabClick(id: Int)
+
+    /** 新建标签：默认打开存储根目录并切换过去。 */
+    fun onTabNew()
+
+    /** 关闭标签；只剩一个时不动作（业务侧提示）。 */
+    fun onTabClose(id: Int)
+
+    /** 关闭除该标签之外的所有标签（保留它并切到它）。 */
+    fun onTabCloseOthers(id: Int)
 
     fun onItemClick(file: File)
     fun onItemLongClick(file: File, anchor: Rect)
