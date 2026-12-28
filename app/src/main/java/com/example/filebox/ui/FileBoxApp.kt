@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -96,9 +98,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import android.graphics.Canvas
-import android.view.View
-import android.widget.EdgeEffect
 import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -165,8 +164,11 @@ private class TabBoxShape(private val radiusPx: Float) : Shape {
  *  - **包围盒里面就是原来的界面**，一帧没动：
  *    内容捕获层（渐变底 + RecyclerView）+ 玻璃浮层。AndroidView 的绘制不进 Compose
  *    的 GraphicsLayer 录制，所以用自定义 onDraw「drawContent() + 手动补画 RecyclerView」；
- *    列表先录进专属 rvLayer 再嵌入（系统拉伸回弹是 RenderNode.stretch 畸变，会落到
- *    「当前画布宿主的 RenderNode」上，录进 rvLayer 才不会连背景一起拉，玻璃得以同步拉伸）；
+ *    列表先录进专属 rvLayer 再嵌入，避免 AndroidView 画面漏出采样。
+ *    回弹是列表自己的 Canvas 变换（BounceRecyclerView.draw，位移 + 越界边锚点缩放），
+ *    屏幕显示列表与 rvLayer 录制走的是同一个 draw、同一份越界量，不再依赖系统拉伸
+ *    （RenderNode.stretch 会落到「当前画布宿主的 RenderNode」上，屏幕与玻璃采样两条路径
+ *    对不齐，回弹时玻璃里的列表会错位）；
  *    滚动 / 数据变化 / 回弹动画都会触发采样重录（否则玻璃后面的画面会冻结）。
  *  - 全部玻璃浮层在捕获层**之外**（玻璃元素在采样层内 = 自指循环 = 必崩）。
  *  - 盒内浮层（上下文菜单 / 对话框 / 进度卡）仍按窗口坐标定位，只在绘制时裁到包围盒内：
@@ -185,10 +187,10 @@ fun FileBoxApp(
 
     // ── 玻璃采样源：Compose 内容 + RecyclerView 画面 ──
     // RecyclerView 先录进专属离屏层 rvLayer，再整体嵌入捕获层。
-    // 系统拉伸回弹（RenderNode.stretch 距离场畸变）由 EdgeEffect.draw 设到「当前画布
-    // 宿主的 RenderNode」上：若直接 rv.draw(捕获层画布)，整个捕获层（含背景渐变）会被
-    // 一起拉伸——旧版「回弹时玻璃错位」的根源。录进 rvLayer 后 stretch 只作用于列表内容，
-    // 玻璃采样嵌套层时按其属性栅格化，玻璃与屏幕同步拉伸。
+    // AndroidView 的绘制不进 Compose 的 GraphicsLayer 录制，必须手动补画。
+    // 回弹变换写在 BounceRecyclerView.draw 里（普通 Canvas 变换）：屏幕显示列表与这里
+    // rv.draw 录进 rvLayer 执行的是同一份变换，全程不碰系统 overscroll 拉伸，
+    // RenderNode.stretch 不会写进捕获层或 rvLayer，屏幕与玻璃自然逐帧一致。
     val rvLayer = rememberGraphicsLayer()
     val backdropOnDraw: ContentDrawScope.() -> Unit = remember {
         {
@@ -430,6 +432,8 @@ fun FileBoxApp(
                     onDirUp = actions::onDirUp,
                     onDirConfirm = actions::onDirConfirm,
                     onDirCancel = actions::onDirCancel,
+                    onOpenRemote = actions::onOpenRemote,
+                    onRemotePick = actions::onRemotePick,
                 )
                 GlassProgressLayer(backdrop = backdrop, progress = state.progress)
             }
@@ -469,7 +473,7 @@ private fun FileRecycler(
     val hostView = LocalView.current
     AndroidView(
         factory = { ctx ->
-            RecyclerView(ctx).apply {
+            BounceRecyclerView(ctx) { hostView.invalidate() }.apply {
                 layoutManager = LinearLayoutManager(ctx)
                 setHasFixedSize(true)
                 itemAnimator = DefaultItemAnimator().apply {
@@ -480,17 +484,11 @@ private fun FileRecycler(
                 clipToPadding = false
                 setBackgroundColor(0)
                 setPadding(0, topPadPx, 0, bottomPadPx)
-                // 回弹用系统原装效果（Android 12+ 拉伸 / 旧版光晕），物理手感与原生完全一致。
-                // 拉伸不产生滚动事件，onScrolled 监听不到 → 由 GlassSyncEdgeEffect 在效果
-                // 动画期间驱动宿主整树重绘，采样端 rvLayer 同帧重录（玻璃同步拉伸）。
-                // ⚠️ 2026-11-07 关掉过度滚动：屏幕上的列表走系统 RenderNode.stretch 拉伸，
-                // 而玻璃采样是另画一份的，两条路径拉伸相位对不齐 —— 多拉一下玻璃里的画面
-                // 就和外面的列表错位（实机观察）。关掉后列表到顶/底停住，玻璃永不错位。
-                overScrollMode = View.OVER_SCROLL_NEVER
-                edgeEffectFactory = object : RecyclerView.EdgeEffectFactory() {
-                    override fun createEdgeEffect(view: RecyclerView, direction: Int): EdgeEffect =
-                        GlassSyncEdgeEffect(view) { hostView.invalidate() }
-                }
+                // 回弹由 BounceRecyclerView 自写：拖动越界与惯性撞边在自定义 EdgeEffect 回调里
+                // 捕获，橡皮筋阻尼 + 解析弹簧回位，视觉变换画在 draw 的 Canvas 上——屏幕显示列表
+                // 与玻璃采样（rvLayer 录制同一个 rv.draw）共用同一份变换，不再走系统拉伸。
+                // 越界量变化 / 回弹动画每帧都会通过 onHostInvalidate 驱动宿主整树重绘，
+                // 玻璃采样同帧重录（与滚动时的同步路径一致）。
                 // 滚动时直接重绘宿主（同帧）：走 Compose state 要等下一帧才生效，
                 // 玻璃采样永远晚一帧——表现就是「玻璃里的图案比列表慢半拍」
                 addOnScrollListener(object : RecyclerView.OnScrollListener() {
@@ -644,8 +642,10 @@ private fun TopNavGlass(
 ) {
     val scroll = rememberScrollState()
     LaunchedEffect(state.breadcrumbs) {
-        // 平滑滚到末尾，保证当前目录可见（smoothScrollTo 会自动钳制到最大位置）
-        scroll.animateScrollTo(scroll.maxValue)
+        // 保证当前目录可见（自动钳制到最大位置）。
+        // 切标签时直接定位不播滚动动画（否则面包屑像“滚出来”似的左右抽动）；同一标签内切目录仍平滑滚。
+        if (state.breadcrumbAnimate) scroll.animateScrollTo(scroll.maxValue)
+        else scroll.scrollTo(scroll.maxValue)
     }
     // 排序菜单锚点 = 排序键自身在窗口中的矩形：菜单从按钮处长出来
     var sortAnchorRect by remember { mutableStateOf(android.graphics.Rect()) }
@@ -1148,30 +1148,13 @@ class FileBoxHost(
 ) {
     fun install() {
         activity.setContent {
-            FileBoxApp(state, actions)
+            // Compose 根部统一替换 overscroll 工厂：verticalScroll / LazyColumn /
+            // horizontalScroll 等默认都从 LocalOverscrollFactory 取效果，这里让它们全部改用
+            // 自写弹性回弹（普通绘制变换，屏幕与玻璃采样同一份），不再走系统 stretch
+            CompositionLocalProvider(LocalOverscrollFactory provides SpringOverscrollFactory.Instance) {
+                FileBoxApp(state, actions)
+            }
         }
-    }
-}
-
-/**
- * 平台 EdgeEffect 薄包装：全部行为委托 super，系统拉伸/光晕完全原装、零改动。
- * 唯一职责——效果仍在动画中（draw 返回 true）时驱动宿主整树重绘：
- * 系统拉伸不触发 onScrolled，滚动监听对它鞭长莫及，必须在这里补上同帧刷新，
- * 否则玻璃采样层冻结在拉伸前的画面（表现即「玻璃错位」）。
- *
- * draw() 每帧会被调两处：屏幕路径（落在 RecyclerView 自己的 RenderNode）与
- * 采样路径（落在 rvLayer）——两条路径读的是同一份弹簧状态（按绝对时间推进，
- * 幂等），屏幕与玻璃天然一致。效果静止后 RecyclerView 不再调 draw，重绘链自然停止。
- */
-private class GlassSyncEdgeEffect(
-    host: RecyclerView,
-    private val invalidateHost: () -> Unit,
-) : EdgeEffect(host.context) {
-
-    override fun draw(canvas: Canvas): Boolean {
-        val keepDrawing = super.draw(canvas)
-        if (keepDrawing) invalidateHost()
-        return keepDrawing
     }
 }
 

@@ -159,7 +159,24 @@ sealed interface DialogUi {
     ) : DialogUi {
         override val title: String get() = if (forUnzip) "选择解压位置" else "选择保存位置"
     }
+
+    /**
+     * 本地选中文件后「上传到远程…」的连接选择框。
+     * [choices] 由业务侧从 RemoteStore 读出的连接映射成纯字符串，UI 不直接碰存储。
+     */
+    data class RemoteChooser(
+        val choices: List<RemoteChoice>,
+    ) : DialogUi {
+        override val title: String = "上传到远程"
+    }
 }
+
+/** 远程连接选择框一行：id 回传业务侧，title = 连接显示名，subtitle = 协议 + 主机端口。 */
+data class RemoteChoice(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+)
 
 /** 进度卡（复制 / 移动 / 删除 / 压缩 / 保存分享）。 */
 data class ProgressUi(
@@ -173,6 +190,11 @@ data class ProgressUi(
 
 class FileBoxUiState {
     var breadcrumbs by mutableStateOf<List<Crumb>>(emptyList())
+    /**
+     * breadcrumbs 变化时是否播滚动动画：标签切换 → false（直接定位，不“滚出来”）；
+     * 同一标签内切目录 → true（保持原来的平滑滚动）。
+     */
+    var breadcrumbAnimate by mutableStateOf(true)
     /** 是否还能返回上级（已到存储根 = false）：顶栏返回键据此置灰 */
     var canGoUp by mutableStateOf(false)
     /** 标签条数据（至少一条）。切换 / 新建 / 关闭后整表替换。 */
@@ -267,6 +289,12 @@ interface FileBoxActions {
 
     /** 设置项「显示隐藏文件」切换（即时生效）。 */
     fun onToggleShowHidden(showHidden: Boolean)
+
+    /** 设置面板里的「远程连接」入口：关掉设置并打开远程连接列表。 */
+    fun onOpenRemote()
+
+    /** 上传到远程的连接选择框里选了某个连接（id）。 */
+    fun onRemotePick(id: String)
 
     fun onPaste()
     fun onClearClipboard()

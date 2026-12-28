@@ -98,6 +98,8 @@ fun GlassDialogLayer(
     onDirUp: () -> Unit,
     onDirConfirm: () -> Unit,
     onDirCancel: () -> Unit,
+    onOpenRemote: () -> Unit,
+    onRemotePick: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var shown by remember { mutableStateOf<DialogUi?>(null) }
@@ -140,6 +142,9 @@ fun GlassDialogLayer(
         Box(
             Modifier
                 .fillMaxSize()
+                // 遮罩跟着卡片一起淡入淡出（appearAlpha）。
+                // 原来这层是静态的：打开一帧变暗，关闭时卡片淡出完 → 整层撤掉 → 整屏亮度一帧跳回（“闪一下”）。
+                .graphicsLayer { alpha = appearAlpha.value }
                 .background(Color(GlassMotion.DIALOG_SCRIM_ARGB))
         )
 
@@ -170,12 +175,13 @@ fun GlassDialogLayer(
                 is DialogUi.Rename -> RenameDialogBody(current, onConfirm, onDismiss)
                 is DialogUi.Confirm -> ConfirmDialogBody(current, onConfirm, onDismiss)
                 is DialogUi.Conflict -> ConflictDialogBody(current, onConfirm, onDismiss)
-                is DialogUi.Settings -> SettingsDialogBody(current, onSettingsToggle, onDismiss)
+                is DialogUi.Settings -> SettingsDialogBody(current, onSettingsToggle, onOpenRemote, onDismiss)
                 is DialogUi.Zip -> ZipDialogBody(current, onZipConfirm, onPickDir, onDismiss)
                 is DialogUi.Unzip -> UnzipDialogBody(current, onUnzipConfirm, onPickDir, onDismiss)
                 is DialogUi.DirPicker -> DirPickerDialogBody(
                     current, onDirEnter, onDirUp, onDirConfirm, onDirCancel
                 )
+                is DialogUi.RemoteChooser -> RemoteChooserDialogBody(current, onRemotePick, onDismiss)
             }
         }
     }
@@ -823,6 +829,7 @@ private fun ConfirmDialogBody(
 private fun SettingsDialogBody(
     dialog: DialogUi.Settings,
     onToggleShowHidden: (Boolean) -> Unit,
+    onOpenRemote: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     // 勾选即时生效：勾选外观由本地面板状态维护，外层 dialog 对象不重建
@@ -857,13 +864,107 @@ private fun SettingsDialogBody(
             Spacer(Modifier.width(12.dp))
             GlassCheckbox(checked = showHidden)
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(4.dp))
+        // 远程文件管理入口：独立一行，点开即关闭设置面板并进入远程连接列表
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {
+                    onDismiss()
+                    onOpenRemote()
+                }
+                .padding(vertical = 9.dp, horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("远程连接", fontSize = 15.sp, color = GlassInk.Primary)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "管理 FTP / SFTP / WebDAV 连接，浏览并传输远程文件。",
+                    fontSize = 12.sp,
+                    color = GlassInk.Secondary,
+                    lineHeight = 17.sp
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Text("进入", fontSize = 13.sp, color = GlassInk.Blue)
+        }
+        Spacer(Modifier.height(12.dp))
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically
         ) {
             DialogTextButton("关闭", primary = true, onClick = onDismiss)
+        }
+    }
+}
+
+/**
+ * 上传到远程的连接选择框：列出已有连接（名称 + 协议/主机），点一行即用该连接开始上传。
+ */
+@Composable
+private fun RemoteChooserDialogBody(
+    dialog: DialogUi.RemoteChooser,
+    onPick: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(Modifier.padding(20.dp)) {
+        Text(dialog.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = GlassInk.Primary)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "选择要上传到的远程连接，文件将上传到该连接的起始目录。",
+            fontSize = 12.sp,
+            color = GlassInk.Secondary,
+            lineHeight = 17.sp
+        )
+        Spacer(Modifier.height(10.dp))
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 240.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            dialog.choices.forEach { choice ->
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onPick(choice.id) }
+                        .padding(vertical = 8.dp, horizontal = 4.dp)
+                ) {
+                    Text(
+                        choice.title,
+                        fontSize = 15.sp,
+                        color = GlassInk.Primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        choice.subtitle,
+                        fontSize = 12.sp,
+                        color = GlassInk.Secondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            DialogTextButton("取消", primary = false, onClick = onDismiss)
         }
     }
 }
@@ -982,6 +1083,7 @@ fun GlassProgressLayer(
 ) {
     var shown by remember { mutableStateOf<ProgressUi?>(null) }
     val scale = remember { Animatable(0.96f) }
+    val appearAlpha = remember { Animatable(0f) }
     val fraction = remember { Animatable(0f) }
 
     LaunchedEffect(progress) {
@@ -990,16 +1092,20 @@ fun GlassProgressLayer(
             shown = progress
             if (first) {
                 scale.snapTo(0.96f)
+                appearAlpha.snapTo(0f)
                 fraction.snapTo(if (progress.max > 0) progress.progress / progress.max.toFloat() else 0f)
             }
             // 进度更新会重启 effect 并取消入场协程，补「未到 1 继续跑」避免停在中间值
             if (first || scale.value < 1f) {
                 scale.animateTo(1f, tween(180, easing = GlassMotion.EmphasizedDecelerate))
             }
+            if (first || appearAlpha.value < 1f) {
+                appearAlpha.animateTo(1f, tween(160, easing = GlassMotion.EmphasizedDecelerate))
+            }
         } else if (shown != null) {
-            // 立即收起：卡片没有透明度通道（见下面 layerBlock 的注释），
-            // 原来在这里 await 的 140ms「淡出」只是让一个看不见的遮罩继续吞触摸，
-            // 会让紧跟着弹出的对话框在这 140ms 内点不动。
+            // 淡出后收起（原来立即撤掉 → 黑遮罩一帧消失 = 闪）。
+            // 退场这 140ms 里 clickable 已关掉（见下面 enabled = progress != null），不会挡住紧接着的对话框。
+            appearAlpha.animateTo(0f, tween(140, easing = GlassMotion.EmphasizedAccelerate))
             shown = null
         }
     }
@@ -1021,10 +1127,10 @@ fun GlassProgressLayer(
     }
 
     val current = shown ?: return
-    // 注意：这里只放 scale。玻璃库的 layerBlock 交给 InverseLayerScope.inverseTransform，
-    // 那边只读 rotationZ/scaleX/scaleY —— alpha 设上去没有任何地方读（GlassKit.kt:192-195 已核实），
-    // 留着只会让人误以为卡片有淡入淡出。
+    // 2026-12-27：alpha 也走 layerBlock（对话框卡片的 appearAlpha 淡出实测生效——录屏里卡片亮度连续下降）。
+    // （此前“layerBlock 只认 rotation/scale、alpha 被忽略”的旧结论与实测不符，已按实测更正。）
     val layerBlock: androidx.compose.ui.graphics.GraphicsLayerScope.() -> Unit = {
+        alpha = appearAlpha.value
         scaleX = scale.value
         scaleY = scale.value
     }
@@ -1032,11 +1138,16 @@ fun GlassProgressLayer(
     Box(
         modifier.fillMaxSize().clickable(
             interactionSource = remember { MutableInteractionSource() },
-            indication = null
+            indication = null,
+            enabled = progress != null   // 退场淡出的 140ms 不吞触摸，免得挡住紧接着的对话框
         ) { /* 吞掉触摸：进度中不可交互 */ },
         contentAlignment = Alignment.Center
     ) {
-        Box(Modifier.fillMaxSize().background(Color(GlassMotion.DIALOG_SCRIM_ARGB)))
+        Box(
+            Modifier.fillMaxSize()
+                .graphicsLayer { alpha = appearAlpha.value }
+                .background(Color(GlassMotion.DIALOG_SCRIM_ARGB))
+        )
         Box(
             Modifier
                 .widthIn(min = 260.dp, max = 320.dp)

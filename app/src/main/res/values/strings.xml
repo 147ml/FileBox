@@ -17,4 +17,6 @@
     <string name="ctx_action_zip">压缩</string>
     <string name="ctx_action_unzip">解压缩</string>
     <string name="ctx_action_delete">删除</string>
+    <string name="ctx_action_upload_remote">上传到远程…</string>
+    <string name="remote_title">远程连接</string>
 </resources>

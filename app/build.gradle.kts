@@ -15,8 +15,8 @@ android {
         minSdk = 29
         // 保持 34：targetSdk 提升会强制 edge-to-edge 等行为变更，本版本只做 UI 玻璃化，不掺行为变更
         targetSdk = 34
-        versionCode = 59
-        versionName = "1.38.4"
+        versionCode = 66
+        versionName = "1.40.1"
         // 只打 ARM（真机都是 arm64/armeabi；x86 是模拟器架构，白占体积）
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -110,6 +110,11 @@ dependencies {
     // commons-compress 提供 SevenZ/Zip 容器读写；xz 提供 7z 用的 LZMA2 编码器（缺它 7z 只能存储不压缩）
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
+
+    // 远程文件管理 v1（FTP / SFTP / WebDAV）
+    implementation("commons-net:commons-net:3.11.1")
+    implementation("com.github.mwiede:jsch:0.2.21")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // 单测：ProgressSink / PasteOps 都是纯 java.*，不需要 Robolectric
     testImplementation("junit:junit:4.13.2")

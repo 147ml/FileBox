@@ -30,12 +30,21 @@ import com.example.filebox.ui.HudUi;
 import com.example.filebox.ui.MenuItemUi;
 import com.example.filebox.ui.MenuUi;
 import com.example.filebox.ui.ProgressUi;
+import com.example.filebox.ui.RemoteActivity;
+import com.example.filebox.ui.RemoteChoice;
 import com.example.filebox.ui.TabUi;
+import com.example.filebox.remote.RemoteConn;
+import com.example.filebox.remote.RemoteException;
+import com.example.filebox.remote.RemoteFs;
+import com.example.filebox.remote.RemoteFsFactory;
+import com.example.filebox.remote.RemotePath;
+import com.example.filebox.remote.RemoteStore;
 
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZFile;
 import org.apache.commons.compress.archivers.sevenz.SevenZMethod;
 import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile;
+import org.apache.commons.compress.utils.MultiReadOnlySeekableByteChannel;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -45,6 +54,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.channels.SeekableByteChannel;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -104,9 +114,15 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         final int id;
         String path;
         final HashSet<File> selected = new HashSet<>();
-        /** 列表滚动位置：LinearLayoutManager 首个可见项 + 相对顶部内边距的偏移。-1 = 顶部。 */
+        /** 当前目录的列表滚动位置：LinearLayoutManager 首个可见项 + 相对顶部内边距的偏移。-1 = 顶部。 */
         int scrollPos = -1;
         int scrollOffset = 0;
+        /**
+         * 该标签到过的每个目录各自的滚动位置（键 = 目录绝对路径，值 = {scrollPos, scrollOffset}）。
+         * 离开目录时记（rememberListScroll），再回到该目录时恢复——返回上级不再从顶部重来。
+         * 只在内存里，不持久化（重启 App 仍是顶部，与原先一致）。
+         */
+        final HashMap<String, int[]> dirScroll = new HashMap<>();
 
         Tab(int id, String path) {
             this.id = id;
@@ -167,6 +183,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private static final int DLG_SHARE_OVERWRITE = 11;
     /** 「压缩分享」压缩完成后：先重命名压缩包，确认后才走系统分享。 */
     private static final int DLG_ZIP_SHARE_RENAME = 12;
+    /** 上传到远程但没有连接：确认去新建。 */
+    private static final int DLG_REMOTE_GO_CREATE = 13;
     private int dialogKind = DLG_NONE;
     /**
      * 对话框「打开次数」计数：每次真正打开（新建/重命名/分享命名）自增一次，
@@ -216,6 +234,7 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private static final String ACT_UNZIP = "unzip";
     private static final String ACT_ZIP_SHARE = "zip_share";
     private static final String ACT_DELETE = "delete";
+    private static final String ACT_UPLOAD_REMOTE = "upload_remote";
     private static final String ACT_SORT_NAME = "sort_name";
     private static final String ACT_SORT_DATE = "sort_date";
     private static final String ACT_SORT_SIZE = "sort_size";
@@ -522,6 +541,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         // 先把滚动位置排进布局的待处理项，再换数据：数据变化后的那一次布局直接从它起排，
         // 不会先按旧位置排一帧再跳
         restoreListScroll(tab);
+        // 标签切换：面包屑换目录但不播滚动动画（直接定位）
+        ui.setBreadcrumbAnimate(false);
         updateBreadcrumb();
         adapter.suppressAnimation = !animate;
         refreshFiles();
@@ -539,10 +560,10 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         }
     }
 
-    /** 把列表当前滚动位置记到活动标签上。 */
+    /** 把列表当前滚动位置记到活动标签上（当前目录 + 该目录自己的记录）。 */
     private void rememberListScroll() {
         Tab tab = activeTab();
-        if (tab == null || recyclerView == null) return;
+        if (tab == null || recyclerView == null || currentDir == null) return;
         RecyclerView.LayoutManager lm = recyclerView.getLayoutManager();
         if (!(lm instanceof LinearLayoutManager)) return;
         LinearLayoutManager llm = (LinearLayoutManager) lm;
@@ -552,6 +573,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         tab.scrollPos = pos;
         // scrollToPositionWithOffset 的偏移相对顶部内边距，这里按同一定义记
         tab.scrollOffset = child == null ? 0 : child.getTop() - recyclerView.getPaddingTop();
+        // 按目录路径再记一份：离开这个目录后再回来（返回上级 / 面包屑 / 重新进入）按它恢复
+        tab.dirScroll.put(currentDir.getAbsolutePath(), new int[]{tab.scrollPos, tab.scrollOffset});
     }
 
     /**
@@ -761,6 +784,32 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         ui.setDialog(new DialogUi.Settings(showHidden));
     }
 
+    @Override
+    public void onOpenRemote() {
+        ui.setDialog(null);
+        startActivity(new Intent(this, RemoteActivity.class));
+    }
+
+    @Override
+    public void onRemotePick(String id) {
+        ui.setDialog(null);
+        RemoteConn picked = null;
+        for (RemoteConn c : RemoteStore.load(this)) {
+            if (c.id != null && c.id.equals(id)) {
+                picked = c;
+                break;
+            }
+        }
+        if (picked == null) {
+            Toast.makeText(this, "连接不存在", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        List<File> files = new ArrayList<>(selectedFiles);
+        if (files.isEmpty()) return;
+        exitSelectionMode();
+        startRemoteUploadTask(picked, files);
+    }
+
     // ═══════════════ 当前文件夹搜索 ═══════════════
 
     @Override
@@ -941,6 +990,10 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
                 File target = dialogTargetFile;
                 dialogTargetFile = null;
                 if (target != null) startShareOverwriteSave(target);
+                return;
+            }
+            if (kind == DLG_REMOTE_GO_CREATE) {
+                startActivity(new Intent(this, RemoteActivity.class));
                 return;
             }
             if (pendingDeleteTargets != null) {
@@ -1187,18 +1240,27 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             clearSearchState();
         }
         boolean dirChanged = !dir.equals(currentDir);
+        // 离开旧目录前先把它当前的滚动位置记下来（此时 currentDir 还是旧目录）：
+        // 每个目录各记一份（Tab.dirScroll），返回上级 / 再进旧目录时恢复
+        if (dirChanged) {
+            rememberListScroll();
+        }
         currentDir = dir;
         prefs.edit().putString(KEY_CURRENT_PATH, dir.getAbsolutePath()).apply();
-        // 路径写回活动标签（标签标题跟着变）；换目录从顶部看起，并把滚动位置排进下一次布局
+        // 路径写回活动标签（标签标题跟着变）；换目录时恢复该目录上次的滚动位置
+        // （没有记录就从顶部），并把滚动位置排进下一次布局
         Tab tab = activeTab();
         if (tab != null) {
             tab.path = dir.getAbsolutePath();
             if (dirChanged) {
-                tab.scrollPos = -1;
-                tab.scrollOffset = 0;
+                int[] saved = tab.dirScroll.get(dir.getAbsolutePath());
+                tab.scrollPos = saved == null ? -1 : saved[0];
+                tab.scrollOffset = saved == null ? 0 : saved[1];
                 restoreListScroll(tab);
             }
         }
+        // 同一标签内切目录：面包屑恢复平滑滚动
+        ui.setBreadcrumbAnimate(true);
         updateBreadcrumb();
         refreshTabsUi();
         saveTabs();
@@ -1335,6 +1397,8 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
                 R.drawable.ic_ctx_rename, false, true));
         items.add(new MenuItemUi(ACT_SHARE, getString(R.string.ctx_action_share),
                 R.drawable.ic_ctx_share, false, false));
+        items.add(new MenuItemUi(ACT_UPLOAD_REMOTE, getString(R.string.ctx_action_upload_remote),
+                R.drawable.ic_upload, false, false));
         // 「压缩」是子菜单入口（纯文字、不带箭头）：点开出现「压缩 / 解压缩 / 压缩分享」三项
         List<MenuItemUi> zipChildren = new ArrayList<>();
         zipChildren.add(new MenuItemUi(ACT_ZIP_RUN, getString(R.string.ctx_action_zip),
@@ -1358,6 +1422,9 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
                 break;
             case ACT_SHARE:
                 shareSelected();
+                break;
+            case ACT_UPLOAD_REMOTE:
+                startRemoteUpload();
                 break;
             case ACT_ZIP:
             case ACT_ZIP_RUN:
@@ -1764,13 +1831,22 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             Toast.makeText(this, "只支持 .7z 和 .zip", Toast.LENGTH_SHORT).show();
             return;
         }
+        // 分卷（.7z.001 / .zip.001…）：不管点了哪一卷，都自动找到第一卷再从它解；先验证分卷齐全
+        if (splitPrefixOf(archive.getName()) != null) {
+            File[] parts = splitVolumes(archive);
+            if (parts == null) {
+                Toast.makeText(this, "分卷不完整：缺少从 .001 起的连续分卷", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            archive = parts[0];   // 统一用第一卷（对话框显示名字 / 解压都从它起）
+        }
         if (currentDir == null) return;
         pendingArchive = archive;
         dialogKind = DLG_UNZIP;
         dialogNonce++;
         ui.setDialog(new DialogUi.Unzip(
                 archive.getName(),
-                mainNameOf(archive.getName()),
+                archiveBaseName(archive.getName()),
                 currentDir.getAbsolutePath(),
                 null,
                 dialogNonce));
@@ -1779,7 +1855,102 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
 
     private static boolean isArchive(String name) {
         String lower = name.toLowerCase(Locale.ROOT);
-        return lower.endsWith(".7z") || lower.endsWith(".zip");
+        return lower.endsWith(".7z") || lower.endsWith(".zip") || splitPrefixOf(name) != null;
+    }
+
+    /** 分卷归档（.7z.NNN 或 .zip.NNN）的前缀（含尾点，如 ".7z."）；非分卷返回 null。 */
+    private static String splitPrefixOf(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        int i7 = lower.lastIndexOf(".7z.");
+        if (i7 > 0 && isAllDigits(lower.substring(i7 + 4))) return ".7z.";
+        int iz = lower.lastIndexOf(".zip.");
+        if (iz > 0 && isAllDigits(lower.substring(iz + 5))) return ".zip.";
+        return null;
+    }
+
+    private static boolean isAllDigits(String s) {
+        if (s.isEmpty()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    /** 分卷归档的卷号（1 起）；非分卷返回 -1。 */
+    private static int splitPartNumber(String name) {
+        String p = splitPrefixOf(name);
+        if (p == null) return -1;
+        try {
+            return Integer.parseInt(name.substring(name.toLowerCase(Locale.ROOT).lastIndexOf(p) + p.length()));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /** 分卷归档的同组卷文件（按卷号升序）；要求从 001 起连续，缺卷/找不全返回 null。 */
+    private static File[] splitVolumes(File archive) {
+        String name = archive.getName();
+        String p = splitPrefixOf(name);
+        if (p == null) return null;
+        int idx = name.toLowerCase(Locale.ROOT).lastIndexOf(p);
+        if (idx <= 0) return null;
+        String prefixLower = name.substring(0, idx + p.length()).toLowerCase(Locale.ROOT);
+        File dir = archive.getParentFile();
+        if (dir == null) return null;
+        File[] all = dir.listFiles();
+        if (all == null) return null;
+        List<File> parts = new ArrayList<>();
+        for (File f : all) {
+            if (!f.isFile()) continue;
+            String n = f.getName();
+            if (n.length() <= prefixLower.length()) continue;
+            if (!n.toLowerCase(Locale.ROOT).startsWith(prefixLower)) continue;
+            if (splitPartNumber(n) < 0) continue;
+            parts.add(f);
+        }
+        if (parts.isEmpty()) return null;
+        Collections.sort(parts, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                return Integer.compare(splitPartNumber(a.getName()), splitPartNumber(b.getName()));
+            }
+        });
+        for (int i = 0; i < parts.size(); i++) {
+            if (splitPartNumber(parts.get(i).getName()) != i + 1) return null;
+        }
+        return parts.toArray(new File[0]);
+    }
+
+    /** 解压默认文件夹名：普通 .7z / .zip 去扩展名；分卷 .7z.001 / .zip.001 去掉整个「.7z.001」。 */
+    private static String archiveBaseName(String name) {
+        String p = splitPrefixOf(name);
+        if (p != null) {
+            int idx = name.toLowerCase(Locale.ROOT).lastIndexOf(p);
+            return name.substring(0, idx);
+        }
+        return mainNameOf(name);
+    }
+
+    /** 分卷的拼接可寻址通道：把同组各卷首尾相接当成一个文件读（7-Zip 的 .7z.001 / .zip.001 都是纯字节分卷）。 */
+    private static SeekableByteChannel openSplitChannel(File archive) throws IOException {
+        File[] parts = splitVolumes(archive);
+        if (parts == null) throw new IOException("分卷不完整");
+        return MultiReadOnlySeekableByteChannel.forFiles(parts);
+    }
+
+    /** 打开 7z：普通 .7z 单文件；.7z.001 分卷把全部卷拼成一个可寻址通道再读。 */
+    private static SevenZFile openSevenZFile(File archive) throws IOException {
+        if (".7z.".equals(splitPrefixOf(archive.getName()))) {
+            return SevenZFile.builder().setSeekableByteChannel(openSplitChannel(archive)).get();
+        }
+        return SevenZFile.builder().setFile(archive).get();
+    }
+
+    /** 打开分卷 zip（.zip.001…）：同样首尾相接后交给 commons-compress 的 ZipFile。 */
+    private static org.apache.commons.compress.archivers.zip.ZipFile openZipSplitFile(File archive) throws IOException {
+        return org.apache.commons.compress.archivers.zip.ZipFile.builder()
+                .setSeekableByteChannel(openSplitChannel(archive)).get();
     }
 
     @Override
@@ -2139,7 +2310,9 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
                 // 只读归档元数据（不解压数据），拿不到就退化成转圈
                 sink.setTotalBytes(archiveTotalBytes(archive));
                 try {
-                    if (archive.getName().toLowerCase(Locale.ROOT).endsWith(".zip")) {
+                    if (".zip.".equals(splitPrefixOf(archive.getName()))) {
+                        unzipZipSplit(archive, destRoot, sink);
+                    } else if (archive.getName().toLowerCase(Locale.ROOT).endsWith(".zip")) {
                         unzipZip(archive, destRoot, sink);
                     } else {
                         unzip7z(archive, destRoot, sink);
@@ -2195,7 +2368,16 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     private static long archiveTotalBytes(File archive) {
         try {
             long sum = 0;
-            if (archive.getName().toLowerCase(Locale.ROOT).endsWith(".zip")) {
+            if (".zip.".equals(splitPrefixOf(archive.getName()))) {
+                try (org.apache.commons.compress.archivers.zip.ZipFile zf = openZipSplitFile(archive)) {
+                    Enumeration<org.apache.commons.compress.archivers.zip.ZipArchiveEntry> en = zf.getEntries();
+                    while (en.hasMoreElements()) {
+                        long s = en.nextElement().getSize();
+                        if (s < 0) return 0;
+                        sum += s;
+                    }
+                }
+            } else if (archive.getName().toLowerCase(Locale.ROOT).endsWith(".zip")) {
                 try (ZipFile zf = new ZipFile(archive)) {
                     Enumeration<? extends ZipEntry> en = zf.entries();
                     while (en.hasMoreElements()) {
@@ -2205,7 +2387,7 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
                     }
                 }
             } else {
-                try (SevenZFile sz = SevenZFile.builder().setFile(archive).get()) {
+                try (SevenZFile sz = openSevenZFile(archive)) {
                     SevenZArchiveEntry entry;
                     while ((entry = sz.getNextEntry()) != null) {
                         long s = entry.getSize();
@@ -2221,7 +2403,7 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
     }
 
     private static void unzip7z(File archive, File destRoot, ProgressSink sink) throws IOException {
-        try (SevenZFile sz = SevenZFile.builder().setFile(archive).get()) {
+        try (SevenZFile sz = openSevenZFile(archive)) {
             SevenZArchiveEntry entry;
             byte[] buf = new byte[65536];
             while ((entry = sz.getNextEntry()) != null) {
@@ -2251,6 +2433,36 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
             byte[] buf = new byte[65536];
             while (en.hasMoreElements()) {
                 ZipEntry e = en.nextElement();
+                File target = safeTarget(destRoot, e.getName());
+                if (target == null) continue;
+                if (e.isDirectory()) {
+                    target.mkdirs();
+                } else {
+                    File parent = target.getParentFile();
+                    if (parent != null) parent.mkdirs();
+                    try (InputStream in = zf.getInputStream(e);
+                         FileOutputStream fos = new FileOutputStream(target)) {
+                        int len;
+                        while ((len = in.read(buf)) > 0) {
+                            fos.write(buf, 0, len);
+                            if (sink != null) sink.addBytes(len);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 分卷 zip（.zip.001…）解压：把同组各卷首尾相接后交给 commons-compress 的 ZipFile。
+     * （7-Zip 的 .zip.001 是普通 zip 的纯字节分卷，拼起来就是完整 zip；与 WinZip 的 z01/z02 格式不同。）
+     */
+    private static void unzipZipSplit(File archive, File destRoot, ProgressSink sink) throws IOException {
+        try (org.apache.commons.compress.archivers.zip.ZipFile zf = openZipSplitFile(archive)) {
+            Enumeration<org.apache.commons.compress.archivers.zip.ZipArchiveEntry> en = zf.getEntries();
+            byte[] buf = new byte[65536];
+            while (en.hasMoreElements()) {
+                org.apache.commons.compress.archivers.zip.ZipArchiveEntry e = en.nextElement();
                 File target = safeTarget(destRoot, e.getName());
                 if (target == null) continue;
                 if (e.isDirectory()) {
@@ -2784,6 +2996,114 @@ public class MainActivity extends AppCompatActivity implements FileBoxActions {
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    // ═══════════════ 上传到远程（本地选中文件 → 远程连接起始目录） ═══════════════
+
+    private static String protocolLabel(String protocol) {
+        if (RemoteConn.PROTO_SFTP.equals(protocol)) return "SFTP";
+        if (RemoteConn.PROTO_WEBDAV.equals(protocol)) return "WebDAV";
+        return "FTP";
+    }
+
+    /** 本地上下文菜单「上传到远程…」：没连接提示去新建，否则列出连接供选择。 */
+    private void startRemoteUpload() {
+        final List<File> files = new ArrayList<>(selectedFiles);
+        if (files.isEmpty()) return;
+        for (File f : files) {
+            if (f.isDirectory()) {
+                Toast.makeText(this, "暂不支持上传文件夹，请选择文件", Toast.LENGTH_SHORT).show();
+                return;
+            }
+        }
+        List<RemoteConn> conns = RemoteStore.load(this);
+        if (conns.isEmpty()) {
+            dialogKind = DLG_REMOTE_GO_CREATE;
+            ui.setDialog(new DialogUi.Confirm("上传到远程", "还没有远程连接，是否现在去新建？", "去新建"));
+            return;
+        }
+        List<RemoteChoice> choices = new ArrayList<>();
+        for (RemoteConn c : conns) {
+            choices.add(new RemoteChoice(c.id, c.displayName(),
+                    protocolLabel(c.protocol) + " · " + c.host + ":" + c.port));
+        }
+        ui.setDialog(new DialogUi.RemoteChooser(choices));
+    }
+
+    /** 串行上传选中的本地文件到连接的起始路径 conn.path；进度走现有进度卡，完成后 toast。 */
+    private void startRemoteUploadTask(final RemoteConn conn, final List<File> files) {
+        final String connName = conn.displayName();
+        final int count = files.size();
+        long totalBytes = 0;
+        for (File f : files) totalBytes += Math.max(0L, f.length());
+        final long grandTotal = totalBytes;
+        final String title = "正在上传…";
+        new AsyncTask<Void, ProgressUi, String[]>() {
+            @Override
+            protected void onPreExecute() {
+                ui.setProgress(new ProgressUi(title, connName + " · 准备中…", 0, 1000, true));
+            }
+
+            private ProgressUi snap(String message, long done) {
+                if (grandTotal <= 0) {
+                    return new ProgressUi(title, message, 0, 1000, true);
+                }
+                int permille = (int) Math.max(0, Math.min(1000, done * 1000 / grandTotal));
+                return new ProgressUi(title, message, permille, 1000, false);
+            }
+
+            @Override
+            protected String[] doInBackground(Void... voids) {
+                RemoteFs fs = null;
+                long base = 0;
+                try {
+                    fs = RemoteFsFactory.open(conn);
+                    for (int i = 0; i < count; i++) {
+                        final File f = files.get(i);
+                        final String name = f.getName();
+                        final String message = connName + " · " + (i + 1) + "/" + count + "  " + name;
+                        final long baseBytes = base;
+                        final long fileSize = Math.max(0L, f.length());
+                        publishProgress(snap(message, baseBytes));
+                        final String remotePath = RemotePath.join(RemotePath.normalize(conn.path), name);
+                        final long[] lastBytes = {-1};
+                        fs.upload(f, remotePath, (done, total) -> {
+                            long d = Math.max(0L, done);
+                            if (lastBytes[0] < 0 || d - lastBytes[0] >= 32768 || d >= fileSize) {
+                                lastBytes[0] = d;
+                                publishProgress(snap(message, baseBytes + d));
+                            }
+                        });
+                        base += fileSize;
+                        publishProgress(snap(message, base));
+                    }
+                    return new String[]{null, String.valueOf(count)};
+                } catch (RemoteException e) {
+                    return new String[]{e.getMessage() == null ? "上传失败" : e.getMessage(), String.valueOf(count)};
+                } catch (Throwable t) {
+                    return new String[]{"上传失败", String.valueOf(count)};
+                } finally {
+                    if (fs != null) fs.close();
+                }
+            }
+
+            @Override
+            protected void onProgressUpdate(ProgressUi... values) {
+                if (values != null && values.length > 0) ui.setProgress(values[0]);
+            }
+
+            @Override
+            protected void onPostExecute(String[] result) {
+                hideProgress();
+                if (result != null && result[0] == null) {
+                    Toast.makeText(MainActivity.this,
+                            "已上传 " + result[1] + " 个文件到「" + connName + "」", Toast.LENGTH_SHORT).show();
+                } else {
+                    String msg = result != null && result[0] != null ? result[0] : "上传失败";
+                    Toast.makeText(MainActivity.this, "上传失败：" + msg, Toast.LENGTH_LONG).show();
+                }
+            }
+        }.execute();
     }
 
     // ═══════════════ 进度卡 ═══════════════

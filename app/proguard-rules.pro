@@ -16,3 +16,8 @@
 -dontwarn com.github.luben.zstd.**
 -dontwarn org.osgi.**
 -dontwarn org.apache.commons.io.**
+
+# JSch（SFTP）：库内部用 Class.forName 反射加载 com.jcraft.jsch.jce.* 实现类（Random 等），
+# 被 R8 混淆/裁掉会 ClassNotFoundException → 用户侧只看到「无法连接服务器」（2026-12-27 真机实测），必须整包保留
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**

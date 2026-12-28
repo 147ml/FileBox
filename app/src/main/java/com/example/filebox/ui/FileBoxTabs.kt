@@ -119,8 +119,8 @@ import kotlin.math.sqrt
  * 玻璃件只在包围盒里面，采样层也在盒里——「玻璃不进采样层」的铁律不变。
  */
 internal object TabBoxSpec {
-    /** 状态栏下沿到标签顶。 */
-    val StripTopPad = 8.dp
+    /** 状态栏下沿到标签顶（2026-12-27：8 → 4dp，标签更贴屏幕顶部）。 */
+    val StripTopPad = 4.dp
     val TabHeight = 36.dp
     val TabRadius = 12.dp
     /** 活动标签落到盒沿的小内凹圆角。 */
